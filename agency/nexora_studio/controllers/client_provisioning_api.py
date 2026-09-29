@@ -103,9 +103,10 @@ class ClientProvisioningAPI(http.Controller):
         # Delegate to the canonical module provisioning owner (Phase 47.34):
         # capabilities -> deterministic module policy -> approved plan ->
         # real Odoo module installation in the isolated client DB.
+        business_category = payload.get('business_category')
         try:
             summary = request.env['nexora.client_environment_service'].provision_modules(
-                env_record.id, capabilities
+                env_record.id, capabilities, business_category=business_category
             )
         except exceptions.ValidationError as e:
             return self._error_response(400, str(e))

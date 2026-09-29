@@ -196,7 +196,7 @@ class ClientEnvironmentService(models.AbstractModel):
         return policy_build_module_plan(capabilities)
 
     @api.model
-    def provision_modules(self, env_id, capabilities):
+    def provision_modules(self, env_id, capabilities, business_category=None):
         """Provision the approved module plan into the client Odoo DB.
 
         Chain: capabilities → deterministic module policy → approved plan →
@@ -317,6 +317,20 @@ class ClientEnvironmentService(models.AbstractModel):
             )
 
         state = 'provisioned' if not outcome['not_installed'] else 'partial'
+
+        # Phase 49B: Seed deterministic demo catalog if 'product' was installed.
+        if 'product' in outcome['installed']:
+            try:
+                from odoo.addons.nexora_studio.services.design.demo_catalog_seeder import seed_catalog
+                registry, cursor, EnvironmentCls = self._client_registry_env(db_name)
+                with cursor as cr:
+                    seed_catalog(registry, cr, EnvironmentCls, business_category=business_category)
+            except Exception as exc:
+                _logger.error('Failed to seed demo catalog for %s: %s', db_name, exc)
+                raise ValidationError(
+                    _('Catalog seeding failed for %s: %s') % (db_name, exc)
+                )
+
         env_record.write({
             'module_provisioning_state': state,
             'module_provisioning_result': json.dumps({
