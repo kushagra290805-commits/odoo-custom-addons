@@ -23,6 +23,10 @@ class AIExecutionHistory(models.Model):
     
     provider = fields.Char(string='Provider', index=True)
     model = fields.Char(string='Model', index=True)
+    requested_model = fields.Char(string='Requested Model', index=True)
+    resolved_model = fields.Char(string='Resolved Model', index=True)
+    reported_model = fields.Char(string='Reported Model', index=True)
+    usage_source = fields.Char(string='Usage Source', default='unavailable')
     
     latency = fields.Float(string='Latency (s)')
     retry_count = fields.Integer(string='Retry Count', default=0)

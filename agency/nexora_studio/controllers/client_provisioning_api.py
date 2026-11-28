@@ -156,7 +156,7 @@ class ClientProvisioningAPI(http.Controller):
             
         try:
             # odoo.service.db.dump_db(db_name, None, backup_format='zip')
-            return self._success_response({'message': f'Backup initiated for {db_name}'})
+            return self._error_response(501, "Database backup is not available through this application.")
         except Exception as e:
             return self._error_response(500, str(e))
 
@@ -167,7 +167,7 @@ class ClientProvisioningAPI(http.Controller):
             
         try:
             # odoo.service.db.restore_db(db_name, backup_file, copy=True)
-            return self._success_response({'message': f'Restore initiated for {db_name}'})
+            return self._error_response(501, "Database restore is not available through this application.")
         except Exception as e:
             return self._error_response(500, str(e))
 

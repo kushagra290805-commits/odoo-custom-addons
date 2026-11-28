@@ -58,10 +58,9 @@ class TestPhase48SupervisorEvaluation(TransactionCase):
             "response": '{"is_valid": false, "instruction": null, "rejection_reason": "Too vague"}'
         }
         
-        with self.assertRaises(Exception) as exc:
-            self.coordinator.start_generation("test requirements", self.session, self.context_id)
-            
-        self.assertIn("Too vague", str(exc.exception))
+        result = self.coordinator.start_generation("test requirements", self.session, self.context_id)
+        self.assertEqual(result.state, GenerationState.FAILED)
+        self.assertEqual(result.metadata['supervisor_review']['reason'], 'prepare_rejected')
         self.assertEqual(self.pipeline.run.call_count, 0)
         
     @patch('odoo.addons.nexora_studio.services.generation.core.generation_runtime.GenerationRuntime')

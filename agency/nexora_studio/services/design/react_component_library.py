@@ -975,7 +975,7 @@ export default function Hero({
   const isFullscreen = variant === 'fullscreen';
 
   const heroStyle = {
-    padding: isFullscreen ? '0' : 'var(--spacing-2xl, 6rem) 0',
+    padding: isFullscreen ? '0' : 'clamp(2rem, 6vw, 5rem) 0',
     minHeight: isFullscreen ? '100vh' : 'auto',
     display: 'flex',
     alignItems: 'center',
@@ -989,8 +989,8 @@ export default function Hero({
 
   return (
     <section className={`hero hero-${variant} ${className}`} style={heroStyle} role="region" aria-label="Hero Banner" {...props}>
-      <div className="container" style={{ display: 'flex', flexDirection: isSplit ? 'row' : 'column', alignItems: 'center', gap: '3rem', justifyContent: 'space-between', width: '100%' }}>
-        <div style={{ flex: 1, maxWidth: isSplit ? '600px' : '800px', margin: isSplit ? '0' : '0 auto' }}>
+      <div className="container" style={{ display: 'grid', gridTemplateColumns: isSplit ? 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))' : 'minmax(0, 1fr)', alignItems: 'center', gap: 'clamp(1.5rem, 4vw, 3rem)', width: '100%' }}>
+        <div style={{ minWidth: 0, width: '100%', maxWidth: isSplit ? '600px' : '800px', margin: isSplit ? '0' : '0 auto' }}>
           {badge && <div style={{ marginBottom: '1.5rem' }}><Badge variant="info" size="md">{badge}</Badge></div>}
           <h1 style={{ fontSize: 'calc(2.5rem + 1.5vw)', fontWeight: '800', lineHeight: '1.15', marginBottom: '1.5rem', color: 'var(--color-text, #f8fafc)' }}>
             {title}
@@ -1012,7 +1012,7 @@ export default function Hero({
           </div>
         </div>
         {image && (
-          <div style={{ flex: 1, width: '100%', maxWidth: isSplit ? '550px' : '800px' }}>
+          <div style={{ minWidth: 0, width: '100%', maxWidth: isSplit ? '550px' : '800px', margin: isSplit ? '0' : '0 auto' }}>
             <div style={{ borderRadius: 'var(--radius-lg, 12px)', overflow: 'hidden', boxShadow: 'var(--shadow-lg)', background: 'rgba(255,255,255,0.05)' }}>
               <img src={image.src || image} alt={image.alt || 'Hero Illustration'} style={{ width: '100%', height: 'auto', display: 'block' }} />
             </div>
@@ -1442,6 +1442,7 @@ export default function ContactForm({
   title = 'Get in Touch',
   subtitle = 'We would love to hear from you. Please fill out the form below.',
   submitLabel = 'Send Message',
+  requireConsent = false,
   onSubmit,
   onSubmitLead,
   className = '',
@@ -1452,8 +1453,8 @@ export default function ContactForm({
   // (the capability-gated Client API lead binding), the form performs a
   // REAL submission with explicit idle/submitting/success/error states,
   // duplicate-submit protection, and a sanitized error surface — raw
-  // backend errors are never displayed. Without the binding the legacy
-  // presentational behavior is preserved unchanged.
+  // backend errors are never displayed. Without a submission handler,
+  // the form reports unavailable instead of claiming a message was sent.
   const isLeadBound = typeof onSubmitLead === 'function';
   const [status, setStatus] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -1461,6 +1462,10 @@ export default function ContactForm({
 
   const leadErrorText = (err) => {
     const code = (err && err.code) || '';
+    if ((err && (err.status === 401 || err.status === 403)) ||
+        code === 'CLIENT_AUTH_INVALID' || code === 'CLIENT_AUTH_EXPIRED') {
+      return 'Enquiry submission is unavailable. The site operator must configure lead capture before messages can be sent.';
+    }
     if (code === 'CLIENT_CAPABILITY_UNAVAILABLE') {
       return 'This contact form is not available right now. Please try again later.';
     }
@@ -1483,6 +1488,11 @@ export default function ContactForm({
       const name = (form.querySelector('#contact-name') || {}).value || '';
       const email = (form.querySelector('#contact-email') || {}).value || '';
       const message = (form.querySelector('#contact-message') || {}).value || '';
+      if (requireConsent && !(form.querySelector('#contact-consent') || {}).checked) {
+        setErrorText('Please consent to being contacted about this enquiry.');
+        setStatus('error');
+        return;
+      }
       if (!name.trim() || !email.trim() || !message.trim()) {
         setErrorText('Please complete all required fields and try again.');
         setStatus('error');
@@ -1491,7 +1501,9 @@ export default function ContactForm({
       setSubmitting(true);
       setStatus(null);
       try {
-        await onSubmitLead({ name: name, email: email, message: message });
+        const payload = { name: name, email: email, message: message };
+        if (requireConsent) payload.consent = true;
+        await onSubmitLead(payload);
         setStatus('success');
         form.reset();
       } catch (err) {
@@ -1502,8 +1514,18 @@ export default function ContactForm({
       }
       return;
     }
-    setStatus('success');
-    if (onSubmit) onSubmit(e);
+    if (typeof onSubmit !== 'function') {
+      setErrorText('Enquiry submission is unavailable. The site operator must configure lead capture before messages can be sent.');
+      setStatus('error');
+      return;
+    }
+    try {
+      await onSubmit(e);
+      setStatus('success');
+    } catch (err) {
+      setErrorText(leadErrorText(err));
+      setStatus('error');
+    }
   };
 
   return (
@@ -1517,9 +1539,7 @@ export default function ContactForm({
           )}
           {status === 'error' && (
             <Alert variant="error" title="Submission Failed" onClose={() => setStatus(null)}>
-              {isLeadBound
-                ? errorText
-                : 'Please complete all required fields and try again.'}
+              {errorText || 'Please complete all required fields and try again.'}
             </Alert>
           )}
           <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', marginTop: '1.5rem' }}>
@@ -1535,6 +1555,12 @@ export default function ContactForm({
               <label htmlFor="contact-message" style={{ display: 'block', fontSize: '0.875rem', fontWeight: '600', marginBottom: '0.5rem' }}>Message</label>
               <textarea id="contact-message" name="message" rows={4} maxLength={4000} required placeholder="How can we help you?" style={{ width: '100%', padding: '0.75rem', borderRadius: 'var(--radius-md, 6px)', border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(0,0,0,0.2)', color: 'var(--color-text, #fff)' }} />
             </div>
+            {requireConsent && (
+              <label htmlFor="contact-consent" style={{ display: 'flex', gap: '0.75rem', alignItems: 'start' }}>
+                <input id="contact-consent" name="consent" type="checkbox" required />
+                <span>I consent to being contacted about this enquiry.</span>
+              </label>
+            )}
             <Button variant="primary" size="lg" type="submit" disabled={submitting} aria-busy={submitting ? 'true' : 'false'} style={{ width: '100%', marginTop: '0.5rem' }}>
               {submitting ? 'Sending…' : submitLabel}
             </Button>

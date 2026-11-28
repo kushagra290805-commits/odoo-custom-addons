@@ -67,24 +67,33 @@ class RequirementEngine(BaseGenerationEngine):
             infer_capabilities, backend_required
         )
 
+        clean_goals = [g for g in (existing.goals or raw_req.preferences.get("goals", [])) if g]
+        clean_features = [f for f in (existing.features or raw_req.preferences.get("features", [])) if f]
+
         capabilities = infer_capabilities(
             business_category=business_category,
             services=services,
-            features=list(raw_req.preferences.get("features", [])),
-            goals=list(raw_req.preferences.get("goals", [])),
+            features=clean_features,
+            goals=clean_goals,
             raw_input=combined_intent,
         )
+
+        # Ensure lead capture capability is active when user requests booking, appointment or lead forms
+        booking_signals = any(k in ' '.join(clean_features + clean_goals).lower() for k in ('booking', 'appointment', 'lead', 'inquiry'))
+        if booking_signals and 'leads' not in capabilities:
+            capabilities.append('leads')
 
         model = RequirementModel(
             raw_input=existing.raw_input, # Always strictly immutable original intent
             current_supervisor_instruction=existing.current_supervisor_instruction,
+            supervisor_findings=existing.supervisor_findings,
             domain=existing.domain or domain,
             target_audience=existing.target_audience or audience,
             business_name=existing.business_name or business_name,
             business_category=existing.business_category or business_category,
             location=existing.location or location,
-            goals=list(existing.goals) or list(raw_req.preferences.get("goals", [])),
-            features=list(existing.features) or list(raw_req.preferences.get("features", [])),
+            goals=clean_goals,
+            features=clean_features,
             branding=branding,
             seo=dict(existing.seo),
             accessibility=dict(existing.accessibility),

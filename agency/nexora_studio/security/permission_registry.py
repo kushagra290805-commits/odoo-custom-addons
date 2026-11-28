@@ -16,6 +16,9 @@ NEXORA_PERMISSIONS = {
     ],
     'group_nexora_viewer': [
         'console.access', 'projects.read', 'templates.read'
+    ],
+    'group_nexora_client': [
+        'portal.access', 'portal.projects.read', 'portal.briefs.write', 'portal.approvals.manage'
     ]
 }
 
@@ -35,4 +38,6 @@ def get_user_primary_role(user):
         return 'developer'
     if user.has_group('nexora_studio.group_nexora_viewer'):
         return 'viewer'
+    if user.has_group('nexora_studio.group_nexora_client'):
+        return 'client'
     return 'none'

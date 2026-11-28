@@ -32,7 +32,9 @@ class ValidationEngine(BaseGenerationEngine):
             return self._execute_browser_validation(artifact, runtime)
         _logger.info("Executing ValidationEngine (Delegating to DesignOrchestrator)...")
         
-        issues = []
+        # Preserve explicitly unavailable qualitative checks from ReviewEngine;
+        # successful technical validation must not erase review coverage gaps.
+        issues = list(artifact.validation.issues)
         a11y_score = 100
         seo_score = 100
         perf_score = 100
@@ -87,29 +89,12 @@ class ValidationEngine(BaseGenerationEngine):
             if not seo.get("description"):
                 issues.append({"type": "error", "message": f"Page {path} is missing SEO description.", "category": "seo"})
                 seo_score -= 15
-        # 3. Dynamic Validation (via Capability Router)
+        # 3. Browser validation belongs to this engine's post-preview phase.
+        # A free-form planning request is not a validation capability: it
+        # selected web research and inactive connectors instead of inspecting
+        # the workspace. Preserve the canonical static/build checks here and
+        # require the existing Playwright phase after preview readiness.
         workspace_path = artifact.workspace.project_path
-        if workspace_path and os.path.exists(workspace_path):
-            try:
-                _logger.info("Running dynamic validation pipeline...")
-                if hasattr(runtime, 'orchestrator'):
-                    context_overrides = {
-                        "shared_variables": {"workspace_path": workspace_path},
-                        "artifacts": {"landing_page_html": artifact.content.pages.get("/", {}).get("html", "")}
-                    }
-                    
-                    trace = runtime.orchestrator.execute_plan(
-                        "Validate the generated website workspace",
-                        target_outputs=["validation_report"],
-                        context_overrides=context_overrides
-                    )
-                    
-                    if trace.steps_failed:
-                        issues.append({"type": "error", "message": f"Dynamic validation step(s) failed: {trace.steps_failed}", "category": "validation"})
-                else:
-                    _logger.warning("Production orchestrator not available for dynamic validation.")
-            except Exception as e:
-                issues.append({"type": "error", "message": f"Dynamic validation execution failed: {e}", "category": "validation"})
                 
         # 4. Build Acceptance (Phase 47.11 / U9.2)
         # Project dependency installation + authoritative production build, run
@@ -118,6 +103,13 @@ class ValidationEngine(BaseGenerationEngine):
         # converted into success. When no real workspace was materialized (e.g.
         # mock-driven pipeline tests) the step is skipped, not failed.
         build_evidence = self._run_build_acceptance(artifact, runtime, issues)
+        req_audit = self._audit_requirements_fulfillment(artifact, issues)
+        from .content_engine import ContentEngine
+        observable = ContentEngine.observable_requirements(artifact)
+        for check in observable['checks']:
+            if not check['passed']:
+                issues.append({'type':'error','category':'content_acceptance','code':check['code'],
+                               'message':'Observable content requirement was not fulfilled: '+check['code']})
 
         a11y_score = max(0, a11y_score)
         seo_score = max(0, seo_score)
@@ -136,6 +128,9 @@ class ValidationEngine(BaseGenerationEngine):
         metadata = {
             "validation_issues_count": len(issues),
             "build_acceptance": build_evidence,
+            "requirements_fulfillment": req_audit,
+            "observable_requirements": observable,
+            "browser_check": {"status":"deferred_to_post_preview_phase", "owner":"nexora.provider.playwright"},
         }
         # Phase 47.40: the ThemeEngine visual fingerprint rides the
         # existing validation evidence path (QA/reproducibility) — no
@@ -152,6 +147,86 @@ class ValidationEngine(BaseGenerationEngine):
                 error=build_evidence.get("error") or "Build acceptance failed",
             )
         return EngineExecutionResult(success=True, artifact=artifact.evolve(validation=model), metadata=metadata, error=None)
+
+    @staticmethod
+    def _audit_requirements_fulfillment(artifact: WebsiteGenerationArtifact, issues: List[Dict]) -> Dict[str, Any]:
+        """Audit page goals; capability fulfillment remains unverified.
+
+        Authoritative capability observations are not supplied to this owner.
+        Complete positive/negative classification requires a separate handoff;
+        requests, labels and arbitrary artifact metadata are not proof.
+        """
+        req = getattr(artifact, 'requirements', None)
+        if not req:
+            return {"status": "skipped", "reason": "no_requirements"}
+        
+        goals = getattr(req, 'goals', []) or []
+        capabilities = getattr(req, 'capabilities', []) or []
+        
+        comp_hierarchy = getattr(getattr(artifact, 'architecture', None), 'component_hierarchy', {}) or {}
+        actual_routes = [
+            comp.get('path') for comp in comp_hierarchy.values()
+            if isinstance(comp, dict) and comp.get('type') == 'page'
+        ]
+        
+        pages_audit = []
+        for goal in goals:
+            g_str = str(goal or '').strip()
+            if not g_str:
+                continue
+            g_low = g_str.lower()
+            matched_route = None
+            for route in actual_routes:
+                r_low = route.lower().strip('/')
+                if not r_low and g_low in ('home', 'landing'):
+                    matched_route = route
+                    break
+                if any(syn in g_low for syn in ('service', 'treatment', 'offering', 'procedure')) and 'services' in r_low:
+                    matched_route = route
+                    break
+                if any(syn in g_low for syn in ('doctor', 'dentist', 'specialist', 'team', 'staff')) and 'doctors' in r_low:
+                    matched_route = route
+                    break
+                if any(syn in g_low for syn in ('pricing', 'price', 'plan', 'rate', 'fee')) and 'pricing' in r_low:
+                    matched_route = route
+                    break
+                if any(syn in g_low for syn in ('contact', 'reach', 'find us')) and 'contact' in r_low:
+                    matched_route = route
+                    break
+                if any(syn in g_low for syn in ('appointment', 'booking', 'reserve')) and ('appointment' in r_low or 'contact' in r_low):
+                    matched_route = route
+                    break
+                if r_low and (r_low in g_low or g_low in r_low):
+                    matched_route = route
+                    break
+            
+            pages_audit.append({
+                "requested_goal": g_str,
+                "fulfilled": matched_route is not None,
+                "route": matched_route
+            })
+            if not matched_route:
+                issues.append({
+                    "type": "warning",
+                    "message": f"Requested page/goal '{g_str}' did not resolve to a dedicated route.",
+                    "category": "requirements"
+                })
+
+        caps_audit = []
+        for cap in capabilities:
+            cap_str = str(cap or '').strip()
+            caps_audit.append({
+                "capability": cap_str,
+                "fulfilled": None
+            })
+
+        return {
+            "requested_pages_count": len(goals),
+            "actual_pages_count": len(actual_routes),
+            "pages_audit": pages_audit,
+            "capabilities_audit": caps_audit,
+            "all_pages_fulfilled": all(p["fulfilled"] for p in pages_audit) if pages_audit else True
+        }
 
     def _run_build_acceptance(self, artifact: WebsiteGenerationArtifact, runtime: 'GenerationRuntime', issues: List[Dict]):
         """Phase 47.11 / U9.2: install + production build acceptance.
@@ -235,8 +310,16 @@ class ValidationEngine(BaseGenerationEngine):
         prior_report = artifact.validation
         prior_issues = list(prior_report.issues or [])
         issues = list(prior_issues)
+        from ..core.review_diagnostics import artifact_identity, rendered_files_identity
+        canonical_id = artifact_identity(artifact)
+        rendered_id = artifact.generation_metadata.get('rendered_artifact_identity')
+        expected_files = artifact.generation_metadata.get('rendered_files_identity')
+        identity_verified = bool(expected_files and rendered_id == canonical_id and
+            expected_files == rendered_files_identity(artifact.workspace.project_path))
 
         evidence = {
+            "artifact_identity": canonical_id,
+            "identity_verified": identity_verified,
             "ran": False,
             "skipped": False,
             "skip_reason": None,
@@ -269,6 +352,12 @@ class ValidationEngine(BaseGenerationEngine):
             final = None
             final_success = success
             if evidence.get("ran"):
+                evidence['identity_verified'] = identity_verified and expected_files == rendered_files_identity(artifact.workspace.project_path)
+                from .content_engine import ContentEngine
+                for check in ContentEngine.observable_requirements(artifact, browser_evidence=evidence)['checks']:
+                    if not check['passed']:
+                        issues.append({'type':'error','category':('browser' if check['code']=='rendered_artifact_matches_canonical' else 'observable_requirements'),'code':check['code'],
+                                       'message':'Observable requirement failed: '+check['code']})
                 blocking = [i for i in issues if i["type"] == "error"]
                 warnings = [i for i in issues if i["type"] == "warning"]
                 final = self._compute_final_acceptance(
@@ -298,6 +387,9 @@ class ValidationEngine(BaseGenerationEngine):
                 "build_acceptance": prior_report.build_acceptance,
                 "browser_validation": evidence,
                 "final_acceptance": final or {},
+                # Replace earlier/stale rows even on failure or skip. Page audit
+                # warnings already belong to full validation; do not append twice.
+                "requirements_fulfillment": self._audit_requirements_fulfillment(artifact, []),
             }
             return EngineExecutionResult(
                 success=final_success,
@@ -493,6 +585,7 @@ class ValidationEngine(BaseGenerationEngine):
                     "console_errors": len(mobile_data.get("console_errors") or []),
                     "network_failures": len(mobile_data.get("network_failures") or []),
                     "http_errors": len(mobile_data.get("http_errors") or []),
+                    "presentation": (mobile_data.get('routes') or [{}])[0].get('presentation'),
                 }
             except Exception as e:
                 evidence["mobile"] = {

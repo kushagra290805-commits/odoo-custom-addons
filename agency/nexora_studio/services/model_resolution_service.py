@@ -30,7 +30,7 @@ class ModelResolutionService(models.AbstractModel):
 
         # Step 2: Project-Level Assignment
         if hasattr(job, 'builder_session_id') and job.builder_session_id:
-            project = job.builder_session_id.project_id
+            project = getattr(job.builder_session_id, 'project_id', None)
             if project and getattr(project, 'assigned_model_id', False) and project.assigned_model_id:
                 _logger.info(f"ModelResolutionService [Job {job_id}]: Selected Project Assigned Model -> {project.assigned_model_id.name} ({project.assigned_model_id.model_id})")
                 return project.assigned_model_id

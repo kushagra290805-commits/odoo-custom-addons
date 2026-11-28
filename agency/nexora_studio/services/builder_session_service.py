@@ -23,15 +23,25 @@ from ..models.runtime_event_constants import RuntimeEvents
 import logging
 import os
 import shutil
+import psycopg2
 
 _logger = logging.getLogger(__name__)
+
+
+class _CanonicalArtifactSaveError(Exception):
+    """Safe failure classification; never retains the original exception text."""
+    def __init__(self, previous_id, phase, can_report=True):
+        super().__init__('Canonical artifact persistence failed.')
+        self.previous_id = previous_id
+        self.phase = phase
+        self.can_report = can_report
 
 # ── Valid state transitions ──────────────────────────────────────
 _TRANSITIONS = {
     'draft':            ['preparing', 'cancelled'],
     'preparing':        ['generating', 'failed', 'cancelled'],
-    'generating':       ['ai_reviewing', 'failed', 'cancelled'],
-    'ai_reviewing':     ['developer_review', 'failed', 'cancelled'],
+    'generating':       ['ai_reviewing', 'completed', 'failed', 'cancelled'],
+    'ai_reviewing':     ['developer_review', 'generating', 'failed', 'cancelled'],
     'developer_review': ['running', 'generating', 'approved', 'failed', 'cancelled'],
     'running':          ['testing', 'developer_review', 'generating', 'failed', 'cancelled'],
     'testing':          ['qa', 'developer_review', 'failed', 'cancelled'],
@@ -39,8 +49,8 @@ _TRANSITIONS = {
     'client_review':    ['approved', 'developer_review', 'failed', 'cancelled'],
     'approved':         ['deploying', 'cancelled'],
     'deploying':        ['completed', 'failed'],
-    'completed':        [],
-    'failed':           ['draft', 'preparing'],
+    'completed':        ['preparing', 'generating', 'failed'],
+    'failed':           ['draft', 'preparing', 'generating'],
     'cancelled':        ['draft'],
 }
 
@@ -184,7 +194,10 @@ class BuilderSessionService(models.AbstractModel):
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(
-                    'SELECT id FROM nexora_builder_session WHERE id = %s FOR UPDATE NOWAIT',
+                    # Still excludes concurrent generation/update/delete, but
+                    # permits FK KEY SHARE checks by committed observations.
+                    # Generation never changes the session's identifying keys.
+                    'SELECT id FROM nexora_builder_session WHERE id = %s FOR NO KEY UPDATE NOWAIT',
                     (session.id,),
                 )
         except Exception as exc:
@@ -327,7 +340,12 @@ class BuilderSessionService(models.AbstractModel):
         if not session.builder_configuration_id:
             raise ValidationError(_('Builder Session must have a Builder Configuration.'))
         if session.builder_configuration_id.status == 'draft':
-            raise ValidationError(_('Builder Configuration must be locked before starting.'))
+            if hasattr(session.builder_configuration_id, 'action_lock_configuration'):
+                session.builder_configuration_id.action_lock_configuration()
+            elif hasattr(session.builder_configuration_id, 'write'):
+                session.builder_configuration_id.write({'status': 'locked'})
+            else:
+                raise ValidationError(_('Builder Configuration must be locked before starting.'))
         return True
 
     @api.model
@@ -379,11 +397,14 @@ class BuilderSessionService(models.AbstractModel):
         return 'Session started successfully.'
 
     @api.model
-    def stop_session(self, session):
+    def stop_session(self, session, report_stop=False):
         """Stop all runtimes in reverse topological order."""
         if session.runtime_state not in ['running', 'busy', 'error', 'starting']:
+            if report_stop:
+                return self.normalize_stop_report(session.id, None)
             return 'Session is not currently active.'
 
+        stop_failed = False
         session.runtime_state = 'stopping'
         self._emit_event(session, RuntimeEvents.SESSION_STATE_CHANGED, 'Initiating reverse topological shutdown.')
 
@@ -410,6 +431,7 @@ class BuilderSessionService(models.AbstractModel):
                 runtime.last_activity = fields.Datetime.now()
                 self._emit_event(session, RuntimeEvents.RUNTIME_STOPPED, f'Runtime {runtime.runtime_type} stopped.', runtime=runtime)
             except Exception as e:
+                stop_failed = True
                 runtime.status = 'stopped'
                 runtime.last_activity = fields.Datetime.now()
                 _logger.error('Error stopping runtime %s: %s', runtime.runtime_type, e)
@@ -420,7 +442,28 @@ class BuilderSessionService(models.AbstractModel):
         session.runtime_last_activity = fields.Datetime.now()
         self._emit_event(session, RuntimeEvents.RUNTIME_STOPPED, 'Builder Session stopped.')
         _logger.info('Session %s stopped.', session.session_uuid)
+        if report_stop:
+            # Only this invocation's caught error is evidence. Owner return values
+            # and stored status do not establish runtime completion.
+            return self.normalize_stop_report(session.id, {
+                'session_id': session.id, 'action': 'pause',
+                'status': 'failed' if stop_failed else 'unverified',
+                'reason': 'stop_path_error' if stop_failed else 'stop_unverified',
+                'runtime_state': 'unverified',
+            })
         return 'Session stopped successfully.'
+
+    @api.model
+    def normalize_stop_report(self, session_id, result):
+        """Allow-list the synchronous stop report; no owner proves stopped here."""
+        if (isinstance(result, dict) and type(result.get('session_id')) is int
+                and result['session_id'] == session_id and result.get('action') == 'pause'
+                and result.get('runtime_state') == 'unverified'
+                and ((result.get('status') == 'failed' and result.get('reason') == 'stop_path_error')
+                     or (result.get('status') == 'unverified' and result.get('reason') == 'stop_unverified'))):
+            return {key: result[key] for key in ('session_id', 'action', 'status', 'reason', 'runtime_state')}
+        return {'session_id': session_id, 'action': 'pause', 'status': 'unverified',
+                'reason': 'stop_unverified', 'runtime_state': 'unverified'}
 
     @api.model
     def restart_session(self, session):
@@ -466,24 +509,53 @@ class BuilderSessionService(models.AbstractModel):
         return 'Session recovered successfully.'
 
     @api.model
-    def destroy_session(self, session):
+    def destroy_session(self, session, report_cleanup=False):
         """Stop runtimes, delete workspace, close session."""
         self.stop_session(session)
 
+        cleanup = 'not_required'
         if session.workspace_id:
             workspace = session.workspace_id
+            cleanup = 'failed'
             try:
                 with self.env.cr.savepoint():
                     session.write({'workspace_id': False})
                     self.env['nexora.workspace_service'].delete_workspace(workspace)
                     workspace.unlink()
+                cleanup = 'completed'
             except Exception as e:
                 _logger.warning('Error during workspace cleanup: %s', e)
 
         session.status = 'cancelled'
         session.closed_at = fields.Datetime.now()
-        self._emit_event(session, RuntimeEvents.SESSION_DESTROYED, 'Builder Session destroyed.')
-        return True
+        messages = {
+            'completed': 'Session cancelled; workspace cleanup completed. Runtime stop is not verified.',
+            'not_required': 'Session cancelled; no associated workspace required cleanup. Runtime stop is not verified.',
+            'failed': 'Session cancelled; workspace cleanup failed. Files may be partially or already removed. Runtime stop is not verified.',
+        }
+        self._emit_event(session, RuntimeEvents.SESSION_DESTROYED, messages[cleanup])
+        result = {
+            'session_id': session.id, 'cancelled': session.status == 'cancelled',
+            'cleanup': cleanup,
+            'reason': {'completed': 'cleanup_completed', 'not_required': 'no_workspace',
+                       'failed': 'cleanup_failed'}[cleanup],
+        }
+        return result if report_cleanup else result['cancelled'] and cleanup in ('completed', 'not_required')
+
+    @api.model
+    def normalize_destroy_report(self, session_id, result):
+        """Allow-list an identity-bound result without exposing arbitrary RPC data."""
+        reasons = {'completed': 'cleanup_completed', 'not_required': 'no_workspace',
+                   'failed': 'cleanup_failed'}
+        if (isinstance(result, dict) and type(result.get('session_id')) is int
+                and result['session_id'] == session_id
+                and type(result.get('cancelled')) is bool
+                and isinstance(result.get('cleanup'), str)
+                and result['cleanup'] in reasons
+                and result.get('reason') == reasons[result['cleanup']]):
+            return {key: result[key] for key in ('session_id', 'cancelled', 'cleanup', 'reason')}
+        return {'session_id': session_id, 'cancelled': None,
+                'cleanup': 'unverified', 'reason': 'outcome_unverified'}
 
     # =================================================================
     # GIT MANAGEMENT
@@ -569,61 +641,239 @@ class BuilderSessionService(models.AbstractModel):
     # AI INTEGRATION
     # =================================================================
 
+    @staticmethod
+    def _format_planning_requirements(raw_requirements, fallback_name=""):
+        """Convert structured planning requirements into the canonical labeled brief
+        format parsed by RequirementAnalyzer, preserving all user-entered fields."""
+        import json
+        if isinstance(raw_requirements, dict) and raw_requirements:
+            business = str(raw_requirements.get('business_name') or fallback_name or '').strip()
+            industry = str(raw_requirements.get('industry') or raw_requirements.get('business_category') or '').strip()
+            pages = raw_requirements.get('required_pages') or ''
+            if isinstance(pages, (list, tuple)):
+                pages = ', '.join(str(p).strip() for p in pages if str(p).strip())
+            else:
+                pages = str(pages).strip()
+            services = raw_requirements.get('services') or pages
+            if isinstance(services, (list, tuple)):
+                services = ', '.join(str(s).strip() for s in services if str(s).strip())
+            else:
+                services = str(services).strip()
+            features = raw_requirements.get('features') or ''
+            if isinstance(features, (list, tuple)):
+                features = ', '.join(str(f).strip() for f in features if str(f).strip())
+            else:
+                features = str(features).strip()
+
+            lines = []
+            if business and industry:
+                lines.append(f"Business: {business} - {industry}")
+            elif business:
+                lines.append(f"Business: {business}")
+            elif industry:
+                lines.append(f"Business: {fallback_name or 'Client'} - {industry}")
+            if pages:
+                lines.append(f"Required Pages: {pages}")
+            if services:
+                lines.append(f"Services: {services}")
+            if features:
+                lines.append(f"Features: {features}")
+            for k, v in raw_requirements.items():
+                if k not in ('business_name', 'industry', 'business_category', 'required_pages', 'services', 'features') and v:
+                    lines.append(f"{k}: {v}")
+            if lines:
+                return "\n".join(lines)
+            return fallback_name or ""
+        if isinstance(raw_requirements, str):
+            return raw_requirements.strip() or (fallback_name or "")
+        if raw_requirements is not None and raw_requirements != {}:
+            return json.dumps(raw_requirements)
+        return fallback_name or ""
+
+    @api.model
+    def _resolve_session_requirements(self, session, requirements=None):
+        """Resolve generation requirements from explicit input, persisted session
+        planning job metadata, or session project/name fallback."""
+        fallback_name = getattr(session, 'project_name', '') or getattr(session, 'name', '') or ""
+        raw_requirements = requirements
+        if raw_requirements is None and getattr(session, 'id', None):
+            try:
+                planner_svc = self.env.get('nexora.project_planner_service') if hasattr(self.env, 'get') else self.env['nexora.project_planner_service']
+                if planner_svc is not None and hasattr(planner_svc, 'get_session_requirements'):
+                    planned_reqs = planner_svc.get_session_requirements(session.id)
+                    if planned_reqs:
+                        raw_requirements = planned_reqs
+            except Exception as e:
+                _logger.warning("Could not load planned requirements for session %s: %s", getattr(session, 'id', '?'), e)
+        return BuilderSessionService._format_planning_requirements(raw_requirements, fallback_name=fallback_name)
+
     @api.model
     def run_generation(self, session, mode='FULL', targets=None, requirements=None):
         """
         Execute the generation pipeline through the GenerationCoordinator and WebsiteGenerationPipeline.
         """
+        if mode != 'MUTATION':
+            # Share runtime's metadata validation before creating a workspace
+            # or spending inference; leave the configuration itself untouched.
+            self.env['nexora.builder_configuration_service'].validate_configuration(
+                session.builder_configuration_id.id)
         session = self._lock_generation_session(session)
+        materialization_review_failed = False
+        if mode == 'MUTATION':
+            # Materialization cannot replace the durable generation verdict.
+            # Read the same review history used by the session action/Console.
+            import json
+            review_event = self.env['nexora.runtime_event'].search([
+                ('builder_session_id', '=', session.id),
+                ('runtime_type', '=', 'generation_review')], order='id desc', limit=1)
+            try:
+                review = json.loads(review_event.message).get('review_result', {}) if review_event else {}
+                materialization_review_failed = bool(review_event) and not (
+                    review.get('decision') == 'accepted' and review.get('contract_valid') is True)
+            except (ValueError, TypeError, AttributeError):
+                materialization_review_failed = True
+            materialization_review_failed |= session.status == 'failed'
         if session.status == 'draft':
             self.transition_state(session, 'preparing', 'Preparing the managed workspace.')
 
         try:
             self._ensure_generation_workspace(session)
             self.transition_state(session, 'generating', 'Generation pipeline started.')
-            session.generation_attempts += 1
-            session.last_generation_at = fields.Datetime.now()
+            if mode != 'MUTATION':
+                session.generation_attempts += 1
+                session.last_generation_at = fields.Datetime.now()
+            if mode != 'MUTATION':
+                try:
+                    plan_model = self.env.get('nexora.execution_plan') if hasattr(self.env, 'get') else self.env['nexora.execution_plan']
+                    if plan_model is not None:
+                        plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                        plan = plan_tbl.search(
+                            [('builder_session_id', '=', session.id)],
+                            order='id desc',
+                            limit=1,
+                        )
+                        if plan and getattr(plan, 'status', None) == 'validated':
+                            plan.write({'status': 'executing'})
+                except psycopg2.Error:
+                    raise
+                except Exception as plan_err:
+                    _logger.warning("Could not mark execution plan as executing: %s", plan_err)
+        except psycopg2.Error:
+            raise
         except Exception as e:
             if session.status == 'preparing':
                 self.transition_state(session, 'failed', f'Generation preparation failed: {e}')
             raise
 
+        coordinator = None
         try:
             from odoo.addons.nexora_studio.services.generation.core.generation_coordinator import GenerationCoordinator
             
             # The orchestrator is standard env or whatever is needed by AI calls
             orchestrator = self.env['nexora.ai_provider_manager']
             coordinator = GenerationCoordinator(orchestrator)
+            # Review/materialization precede canonical persistence. Do not
+            # project terminal success until this service saves the artifact.
+            coordinator.event_bus.defer_completion()
             
-            # Prompt could be taken from session requirements
-            raw_requirements = requirements
-            if raw_requirements is None:
-                raw_requirements = session.project_name or ""
-            if not isinstance(raw_requirements, str):
-                import json
-                raw_requirements = json.dumps(raw_requirements)
+            # Resolve requirements from explicit input, planning job, or session project_name
+            raw_requirements = self._resolve_session_requirements(session, requirements)
             context_id = str(session.session_uuid)
             
             result_context = coordinator.start_generation(raw_requirements, session, context_id, mode=mode)
 
             if result_context and result_context.state.name == "COMPLETED":
-                # Wire token into Vite env if not present by writing .env.local
-                try:
-                    cenv = False
-                    if session.project_name:
-                        cenv = self.env['nexora.client_environment'].search([('name', '=', session.project_name)], limit=1)
-                    if not cenv:
-                        cenv = self.env['nexora.client_environment'].search([('status', '=', 'ready')], order='id desc', limit=1)
-                    
-                    if cenv:
-                        token_info = self.env['nexora.client_environment_service'].issue_client_api_token(cenv.id)
-                        if token_info and 'token' in token_info:
-                            env_file = os.path.join(session.workspace_id.workspace_path, '.env.local')
-                            with open(env_file, 'a', encoding='utf-8') as f:
-                                f.write(f"\nNEXORA_CLIENT_API_TOKEN={token_info['token']}\n")
-                except Exception as e:
-                    _logger.warning("Failed to wire token to workspace .env.local: %s", e)
-                self.transition_state(session, 'completed', 'Generation successfully completed and verified by Supervisor.')
+                if mode != 'MUTATION' and result_context.metadata.get('supervisor_accepted') is not True:
+                    raise ValidationError(_('Generation materialized, but Supervisor acceptance is unverified.'))
+                # Phase 50A: SAVE canonical composition back to a durable workspace version
+                # But do NOT create a new version if we are just materializing a mutation (Phase 50C)
+                if mode != 'MUTATION':
+                    previous_id = session.active_version_id.id if session.active_version_id else False
+                    try:
+                        import json
+                        comp_hier = result_context.artifact.architecture.component_hierarchy
+                        editor_props = getattr(result_context.artifact.component_tree, 'editor_props', {})
+                        
+                        layout_dict_to_save = dict(comp_hier) if comp_hier else {}
+                        last_pattern = result_context.metadata.get("architecture_last_pattern")
+                        if last_pattern:
+                            layout_dict_to_save["_meta_last_pattern"] = last_pattern
+                        
+                        theme = getattr(result_context.artifact, 'theme', None)
+                        theme_dict = {}
+                        if theme:
+                            theme_dict = {
+                                'colors': getattr(theme, 'colors', {}) or {},
+                                'font_heading': getattr(theme, 'font_heading', 'Inter') or 'Inter',
+                                'font_body': getattr(theme, 'font_body', 'Inter') or 'Inter',
+                                'design_tokens': getattr(theme, 'design_tokens', {}) or {},
+                                'typography_scale': getattr(theme, 'typography_scale', {}) or {},
+                                'spacing_system': getattr(theme, 'spacing_system', {}) or {},
+                                'radius': getattr(theme, 'radius', '') or '',
+                                'shadows': getattr(theme, 'shadows', '') or '',
+                                'motion': getattr(theme, 'motion', {}) or {},
+                            }
+                            vd = (getattr(result_context.artifact, 'generation_metadata', {}) or {}).get('visual_direction') or {}
+                            if vd:
+                                theme_dict['palette_family'] = vd.get('palette_family')
+                                theme_dict['density'] = vd.get('density')
+                                theme_dict['corner_style'] = vd.get('corner_style')
+                                theme_dict['depth_level'] = vd.get('depth_level')
+
+                        from dataclasses import asdict
+                        new_version = self._persist_canonical_version(session, {
+                            'name': f"Generation {session.generation_attempts}",
+                            'session_id': session.id,
+                            'parent_version_id': session.active_version_id.id if session.active_version_id else False,
+                            'layout_data': json.dumps(layout_dict_to_save) if layout_dict_to_save else '{}',
+                            'component_tree_data': json.dumps({'editor_props': editor_props}) if editor_props else '{}',
+                            'theme_data': json.dumps(theme_dict) if theme_dict else '{}',
+                            'content_data': json.dumps(asdict(result_context.artifact.content)),
+                            'assets_data': json.dumps(asdict(result_context.artifact.assets)),
+                            'approval_status': 'approved',
+                            'change_summary': json.dumps({'review':result_context.metadata.get('supervisor_review',{})})
+                        })
+                        _logger.info("Phase 50A: Saved canonical component identity to BuilderWorkspaceVersion %s", new_version.id)
+                    except (psycopg2.Error, _CanonicalArtifactSaveError):
+                        raise
+                    except Exception:
+                        raise _CanonicalArtifactSaveError(previous_id, 'serialization') from None
+
+                    try:
+                        plan_model = self.env.get('nexora.execution_plan') if hasattr(self.env, 'get') else self.env['nexora.execution_plan']
+                        if plan_model is not None:
+                            plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                            plan = plan_tbl.search(
+                                [('builder_session_id', '=', session.id)],
+                                order='id desc',
+                                limit=1,
+                            )
+                            if plan and getattr(plan, 'status', None) != 'completed':
+                                plan.write({'status': 'completed'})
+                    except psycopg2.Error:
+                        raise
+                    except Exception as plan_err:
+                        _logger.warning("Could not update execution plan status on completion: %s", plan_err)
+
+                # Generation never issues/rotates client credentials or guesses
+                # an environment by name/latest-ready. The existing explicit
+                # administrator provisioning flow owns client API credentials;
+                # an unbound preview must retain its unavailable/error state.
+                completion_reason = ('Workspace materialization completed; no inference or Supervisor review performed.'
+                                     if mode == 'MUTATION' else
+                                     'Generation successfully completed and verified by Supervisor.')
+                completion_state = 'failed' if materialization_review_failed else 'completed'
+                if materialization_review_failed:
+                    completion_reason += ' Existing failed Supervisor review retained.'
+                self.transition_state(session, completion_state, completion_reason)
+                if materialization_review_failed:
+                    session.current_stage = 'Supervisor review failed'
+                self._update_session_health_and_state(session)
+                if materialization_review_failed:
+                    coordinator.event_bus.discard_completion()
+                else:
+                    coordinator.event_bus.release_completion(
+                        session.active_version_id.id if session.active_version_id else False)
                 # Phase 47.29: surface the EXISTING composition manifest
                 # (pattern, per-section modes, deterministic percentage,
                 # fallback/asset evidence) to the operator through the
@@ -632,7 +882,8 @@ class BuilderSessionService(models.AbstractModel):
                 # no new model or schema.
                 try:
                     self._emit_event(
-                        session, RuntimeEvents.GENERATION_COMPLETED,
+                        session, (RuntimeEvents.GENERATION_ARTIFACT_GENERATED if mode == 'MUTATION'
+                                  else RuntimeEvents.GENERATION_COMPLETED),
                         _composition_summary(
                             getattr(result_context, 'metadata', None) or {}))
                 except Exception as emit_error:
@@ -647,11 +898,125 @@ class BuilderSessionService(models.AbstractModel):
                     error_msg += f" | {pipeline_error}"
                 raise Exception(error_msg)
             return True
+        except psycopg2.Error:
+            raise  # No ORM reads/writes in a potentially aborted transaction.
         except Exception as e:
-            _logger.error('Generation failed for session %s: %s', session.session_uuid, e)
-            self._emit_event(session, RuntimeEvents.SESSION_ERROR, f'Generation failed: {e}')
-            self.transition_state(session, 'failed', f'Generation failed: {e}')
+            if isinstance(e, _CanonicalArtifactSaveError) and not e.can_report:
+                raise  # Savepoint entry/cleanup did not establish a safe boundary.
+            if isinstance(e, _CanonicalArtifactSaveError):
+                _logger.error('Canonical artifact persistence failed (phase=%s)', e.phase)
+            else:
+                _logger.error('Generation failed for session %s: %s', session.session_uuid, e)
+            if mode != 'MUTATION':
+                try:
+                    plan_model = self.env.get('nexora.execution_plan') if hasattr(self.env, 'get') else self.env['nexora.execution_plan']
+                    if plan_model is not None:
+                        plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                        plan = plan_tbl.search(
+                            [('builder_session_id', '=', session.id)],
+                            order='id desc',
+                            limit=1,
+                        )
+                        if plan and getattr(plan, 'status', None) in ('validated', 'executing'):
+                            plan.write({'status': 'failed'})
+                except psycopg2.Error:
+                    raise
+                except Exception:
+                    pass
+            if isinstance(e, _CanonicalArtifactSaveError):
+                return self._report_canonical_save_failure(session, result_context, e, coordinator)
+            review = getattr(locals().get('result_context'), 'metadata', {}).get('supervisor_review')
+            if review:
+                # Return a business failure, so the RPC can commit the retained
+                # workspace, review history and failed status rather than
+                # rolling everything back as a transport exception.
+                from dataclasses import asdict
+                import json
+                artifact = result_context.artifact
+                previous_id = session.active_version_id.id if session.active_version_id else False
+                try:
+                    if artifact.content.pages:
+                        self._persist_canonical_version(session, {
+                            'name':'Retained artifact — Supervisor review failed', 'session_id':session.id,
+                            'parent_version_id':previous_id,
+                            'approval_status':('rejected' if review.get('artifact_review_state','reviewed_rejected')=='reviewed_rejected' else 'pending'),
+                            'change_summary':json.dumps({'review':review}),
+                            'content_data':json.dumps(asdict(artifact.content)),
+                            'assets_data':json.dumps(asdict(artifact.assets)),
+                            'theme_data':json.dumps(asdict(artifact.theme)),
+                            'layout_data':json.dumps(artifact.architecture.component_hierarchy),
+                            'component_tree_data':json.dumps({'editor_props':artifact.component_tree.editor_props}),
+                        })
+                except psycopg2.Error:
+                    raise
+                except _CanonicalArtifactSaveError as save_failure:
+                    if not save_failure.can_report:
+                        raise
+                    return self._report_canonical_save_failure(session, result_context, save_failure, coordinator)
+                except Exception:
+                    return self._report_canonical_save_failure(session, result_context,
+                        _CanonicalArtifactSaveError(previous_id, 'serialization'), coordinator)
+                self._emit_event(session, RuntimeEvents.SESSION_ERROR, 'Supervisor review failed; artifact retained.')
+                self.transition_state(session, 'failed', 'Supervisor review failed; artifact retained.')
+                session.current_stage = 'Supervisor review failed'
+                return {'status':'error','error':'Supervisor review failed; artifact retained.', 'review':review}
+            self._emit_event(session, RuntimeEvents.SESSION_ERROR, 'Generation failed; see bounded diagnostic history.')
+            self.transition_state(session, 'failed', 'Generation failed; see bounded diagnostic history.')
             raise
+        finally:
+            if coordinator is not None:
+                coordinator.event_bus.discard_completion()
+
+    @api.model
+    def _persist_canonical_version(self, session, values):
+        """Atomic version/pointer save, not an enclosing-transaction commit."""
+        previous_id = session.active_version_id.id if session.active_version_id else False
+        boundary = None
+        phase = 'savepoint_open'
+        try:
+            with self.env.cr.savepoint() as boundary:
+                phase = 'version_create'
+                version = self.env['nexora.builder.workspace.version'].create(values)
+                phase = 'active_version_update'
+                session.write({'active_version_id': version.id})
+                phase = 'savepoint_flush'
+            return version
+        except psycopg2.Error:
+            raise  # No ORM reporting, local transaction retry or commit.
+        except Exception:
+            raise _CanonicalArtifactSaveError(
+                previous_id, phase, can_report=bool(boundary and boundary.closed),
+            ) from None
+
+    @api.model
+    def _report_canonical_save_failure(self, session, context, failure, coordinator):
+        """Bounded business failure; leave the previous canonical artifact intact."""
+        import json
+        from .generation.core.review_diagnostics import artifact_identity
+        from .generation.events.events import GenerationFailed
+        identity = None
+        try:
+            identity = artifact_identity(context.artifact)
+        except (TypeError, ValueError, AttributeError):
+            pass
+        persistence = {
+            'status': 'failed', 'phase': failure.phase,
+            'previous_version_id': failure.previous_id,
+            'artifact_identity': identity, 'business_commit_confirmed': False,
+        }
+        message = 'Canonical artifact persistence failed; generation did not complete.'
+        coordinator.event_bus.discard_completion()
+        coordinator.event_bus.publish(GenerationFailed(
+            session_id=str(session.id), generation_id=context.context_id,
+            correlation_id=context.context_id, current_state='FAILED', error=message,
+            metadata={'error_code': 'canonical_persistence_failed', 'persistence': persistence},
+        ))
+        self._emit_event(session, RuntimeEvents.SESSION_ERROR,
+                         json.dumps({'message': message, 'persistence': persistence}))
+        self.transition_state(session, 'failed', message)
+        session.current_stage = 'Canonical persistence failed'
+        return {'status': 'error', 'error': message, 'error_code': 'canonical_persistence_failed',
+                'persistence': persistence, 'review': context.metadata.get('supervisor_review') or {}}
 
     @api.model
     def cancel_generation(self, session):
@@ -659,6 +1024,348 @@ class BuilderSessionService(models.AbstractModel):
         self.transition_state(session, 'cancelled', 'User requested graceful cancellation.')
         self._emit_event(session, RuntimeEvents.SESSION_STATE_CHANGED, 'Graceful cancellation requested.')
         # Assuming GenerationStateManager reads session status or another mechanism interrupts it
+        return True
+
+    @api.model
+    def apply_property_mutation(self, session, instance_id, property_name, property_value):
+        """Phase 50C & Phase 53: Apply a bounded property or theme mutation."""
+        if instance_id == 'theme':
+            return self.apply_theme_mutation(session, property_name, property_value)
+
+        from odoo.addons.nexora_studio.services.generation.core.editor_schema import validate_editor_props, _CATEGORY_SCHEMA
+        
+        # 1. Validate property support dynamically against schema
+        target_category = None
+        valid_values = None
+        for cat, props in _CATEGORY_SCHEMA.items():
+            if property_name in props:
+                target_category = cat
+                valid_values = props[property_name]
+                break
+                
+        if not target_category:
+            raise ValueError(f"Property '{property_name}' is not supported by the canonical schema.")
+            
+        if valid_values is not None and property_value not in valid_values:
+            raise ValueError(f"Invalid value '{property_value}' for property '{property_name}'.")
+            
+        # 2. Get current active version
+        version = session.active_version_id
+        if not version:
+            raise ValueError("No active workspace version exists to mutate.")
+            
+        # 3. Parse layout and verify instance existence
+        import json
+        layout_data = json.loads(version.layout_data or '{}')
+        instance_exists = False
+        for page_data in layout_data.values():
+            if isinstance(page_data, dict) and page_data.get('type') == 'page':
+                if instance_id in page_data.get('section_instances', []):
+                    instance_exists = True
+                    break
+        if not instance_exists:
+            raise ValueError(f"Instance '{instance_id}' not found in canonical component tree.")
+            
+        # 4. Extract existing editor_props and apply mutation
+        component_tree_data = json.loads(version.component_tree_data or '{}')
+        editor_props = component_tree_data.get('editor_props', {})
+        
+        if instance_id not in editor_props:
+            editor_props[instance_id] = {}
+        if target_category not in editor_props[instance_id]:
+            editor_props[instance_id][target_category] = {}
+            
+        editor_props[instance_id][target_category][property_name] = property_value
+        
+        # Validate the constructed dict using canonical schema
+        clean_node_props = validate_editor_props(editor_props[instance_id])
+        editor_props[instance_id] = clean_node_props
+        
+        component_tree_data['editor_props'] = editor_props
+        
+        # 5. Create new version preserving theme_data
+        new_version = self.env['nexora.builder.workspace.version'].create({
+            'name': f"Mutation ({property_name})",
+            'session_id': session.id,
+            'parent_version_id': version.id,
+            'layout_data': json.dumps(layout_data),
+            'component_tree_data': json.dumps(component_tree_data),
+            'theme_data': version.theme_data or '{}',
+            'content_data': version.content_data or '{}',
+            'assets_data': version.assets_data or '{}',
+            'approval_status': version.approval_status if version.approval_status in ('rejected','pending') else 'auto_committed',
+            'version_number': version.version_number + 1
+        })
+        session.write({'active_version_id': new_version.id})
+        self._emit_event(session, 'PropertyMutated', f"Property {property_name} mutated on {instance_id}")
+        
+        # 6. Re-run generation pipeline to materialize
+        self.run_generation(session, mode='MUTATION')
+        return True
+
+    @api.model
+    def apply_theme_mutation(self, session, property_name, property_value):
+        """Phase 53: Apply a canonical theme / design token mutation."""
+        from odoo.addons.nexora_studio.services.generation.engines.theme_engine import (
+            _PALETTE_FAMILIES, _WEBFONT_FAMILIES, _FONT_PAIRS,
+            _DENSITY_SCALES, _CORNER_SCALES, _DEPTH_SCALES, _derive_palette
+        )
+        import json
+        import re
+
+        version = session.active_version_id
+        if not version:
+            raise ValueError("No active workspace version exists to mutate.")
+
+        # Load existing theme_data or canonical defaults
+        theme_data = json.loads(version.theme_data or '{}') if version.theme_data else {}
+        palette_family = theme_data.get('palette_family') or 'slate'
+        if palette_family not in _PALETTE_FAMILIES:
+            palette_family = 'slate'
+        theme_data['palette_family'] = palette_family
+
+        default_palette = _derive_palette(palette_family)
+        colors = dict(default_palette)
+        if isinstance(theme_data.get('colors'), dict):
+            colors.update({k: v for k, v in theme_data['colors'].items() if v})
+        theme_data['colors'] = colors
+
+        theme_data.setdefault('font_heading', default_palette.get('font_heading', 'Inter'))
+        theme_data.setdefault('font_body', default_palette.get('font_body', 'Inter'))
+        theme_data.setdefault('font_pair', 'grotesk_tech')
+        theme_data.setdefault('density', 'standard')
+        theme_data.setdefault('corner_style', 'soft')
+        theme_data.setdefault('depth_level', 'subtle')
+
+        # Validate and apply mutation
+        if property_name == 'palette_family':
+            if property_value not in _PALETTE_FAMILIES:
+                valid_families = ", ".join(sorted(_PALETTE_FAMILIES.keys()))
+                raise ValueError(f"Invalid palette family '{property_value}'. Supported: {valid_families}")
+            theme_data['palette_family'] = property_value
+            theme_data['colors'] = _derive_palette(property_value)
+            family_defaults = _PALETTE_FAMILIES[property_value]
+            theme_data['font_heading'] = family_defaults.get('font_heading', theme_data['font_heading'])
+            theme_data['font_body'] = family_defaults.get('font_body', theme_data['font_body'])
+
+        elif property_name in (
+            'primary', 'secondary', 'accent', 'background', 'surface',
+            'foreground', 'text', 'muted', 'border', 'card', 'primary_foreground'
+        ):
+            if not isinstance(property_value, str) or not re.match(r'^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$', property_value.strip()):
+                raise ValueError(f"Invalid hex color '{property_value}' for '{property_name}'.")
+            norm_key = 'foreground' if property_name == 'text' else property_name
+            theme_data['colors'][norm_key] = property_value.strip()
+
+        elif property_name == 'font_pair':
+            if property_value not in _FONT_PAIRS:
+                valid_pairs = ", ".join(sorted(_FONT_PAIRS.keys()))
+                raise ValueError(f"Invalid font pair '{property_value}'. Supported: {valid_pairs}")
+            heading, body = _FONT_PAIRS[property_value]
+            theme_data['font_pair'] = property_value
+            theme_data['font_heading'] = heading
+            theme_data['font_body'] = body
+
+        elif property_name == 'font_heading':
+            if property_value not in _WEBFONT_FAMILIES:
+                valid_fonts = ", ".join(sorted(_WEBFONT_FAMILIES))
+                raise ValueError(f"Invalid heading font '{property_value}'. Supported: {valid_fonts}")
+            theme_data['font_heading'] = property_value
+
+        elif property_name == 'font_body':
+            if property_value not in _WEBFONT_FAMILIES:
+                valid_fonts = ", ".join(sorted(_WEBFONT_FAMILIES))
+                raise ValueError(f"Invalid body font '{property_value}'. Supported: {valid_fonts}")
+            theme_data['font_body'] = property_value
+
+        elif property_name == 'density':
+            if property_value not in _DENSITY_SCALES:
+                valid_scales = ", ".join(sorted(_DENSITY_SCALES.keys()))
+                raise ValueError(f"Invalid density '{property_value}'. Supported: {valid_scales}")
+            theme_data['density'] = property_value
+
+        elif property_name == 'corner_style':
+            if property_value not in _CORNER_SCALES:
+                valid_scales = ", ".join(sorted(_CORNER_SCALES.keys()))
+                raise ValueError(f"Invalid corner style '{property_value}'. Supported: {valid_scales}")
+            theme_data['corner_style'] = property_value
+
+        elif property_name == 'depth_level':
+            if property_value not in _DEPTH_SCALES:
+                valid_scales = ", ".join(sorted(_DEPTH_SCALES.keys()))
+                raise ValueError(f"Invalid depth level '{property_value}'. Supported: {valid_scales}")
+            theme_data['depth_level'] = property_value
+
+        else:
+            raise ValueError(f"Property '{property_name}' is not supported by the canonical theme schema.")
+
+        # Create new version preserving layout_data and component_tree_data
+        new_version = self.env['nexora.builder.workspace.version'].create({
+            'name': f"Theme Mutation ({property_name})",
+            'session_id': session.id,
+            'parent_version_id': version.id,
+            'layout_data': version.layout_data or '{}',
+            'component_tree_data': version.component_tree_data or '{}',
+            'theme_data': json.dumps(theme_data),
+            'content_data': version.content_data or '{}',
+            'assets_data': version.assets_data or '{}',
+            'approval_status': version.approval_status if version.approval_status in ('rejected','pending') else 'auto_committed',
+            'version_number': version.version_number + 1
+        })
+        session.write({'active_version_id': new_version.id})
+        self._emit_event(session, 'version.committed', f"Theme property {property_name} updated to {property_value}")
+
+        # Materialize tokens to workspace stylesheet
+        self._materialize_theme_tokens(session, theme_data)
+
+        # Re-run generation pipeline in MUTATION mode to keep artifacts in sync
+        try:
+            self.run_generation(session, mode='MUTATION')
+        except psycopg2.Error:
+            raise  # Database recovery belongs to the enclosing transaction.
+        except Exception as e:
+            _logger.warning("Pipeline mutation refresh failed (theme materialized): %s", e)
+
+        return True
+
+    @api.model
+    def _materialize_theme_tokens(self, session, theme_dict):
+        """Materialize canonical theme tokens into the workspace src/styles/tokens.css."""
+        if not session.workspace_id or not session.workspace_id.workspace_path:
+            return False
+        ws_path = session.workspace_id.workspace_path
+        tokens_dir = os.path.join(ws_path, 'src', 'styles')
+        tokens_file = os.path.join(tokens_dir, 'tokens.css')
+        try:
+            import json
+            import re
+            from odoo.addons.nexora_studio.services.design.render_domain import RenderToken
+            from odoo.addons.nexora_studio.services.design.providers.react_provider import ReactRenderingProvider
+            from odoo.addons.nexora_studio.services.generation.engines.theme_engine import (
+                _DENSITY_SCALES, _CORNER_SCALES, _DEPTH_SCALES
+            )
+
+            tokens = []
+            colors = theme_dict.get('colors') or {}
+            for key in ('primary', 'primary_foreground', 'secondary', 'accent', 'background', 'surface', 'foreground', 'border', 'muted', 'card'):
+                val = colors.get(key)
+                if val:
+                    tokens.append(RenderToken(name=key, token_type='color', value=str(val), category='brand'))
+                    if key == 'foreground':
+                        tokens.append(RenderToken(name='text', token_type='color', value=str(val), category='brand'))
+            
+            font_heading = theme_dict.get('font_heading') or 'Inter'
+            font_body = theme_dict.get('font_body') or 'Inter'
+            serif_hint = 'Georgia, serif' if any(kw in font_heading.lower() for kw in ('playfair', 'lora', 'cormorant')) else 'system-ui, sans-serif'
+            tokens.append(RenderToken(name='heading', token_type='font', value=f"'{font_heading}', {serif_hint}", category='typography'))
+            tokens.append(RenderToken(name='body', token_type='font', value=f"'{font_body}', system-ui, sans-serif", category='typography'))
+
+            density = theme_dict.get('density') or 'standard'
+            density_scale = _DENSITY_SCALES.get(density, _DENSITY_SCALES['standard'])
+            for k, v in density_scale.items():
+                tokens.append(RenderToken(name=k, token_type='spacing', value=str(v), category='layout'))
+
+            corner_style = theme_dict.get('corner_style') or 'soft'
+            corner_scale = _CORNER_SCALES.get(corner_style, _CORNER_SCALES['soft'])
+            for k, v in corner_scale.items():
+                tokens.append(RenderToken(name=k, token_type='radius', value=str(v), category='layout'))
+
+            depth_level = theme_dict.get('depth_level') or 'subtle'
+            depth_scale = _DEPTH_SCALES.get(depth_level, _DEPTH_SCALES['subtle'])
+            for k, v in depth_scale.items():
+                tokens.append(RenderToken(name=k, token_type='shadow', value=str(v), category='layout'))
+
+            provider = ReactRenderingProvider()
+            css = provider._generate_tokens_css(tokens)
+
+            # Check if tailwind is used in workspace
+            pkg_path = os.path.join(ws_path, 'package.json')
+            if os.path.exists(pkg_path):
+                try:
+                    with open(pkg_path, 'r', encoding='utf-8') as pf:
+                        pkg_data = json.load(pf)
+                        if 'tailwindcss' in (pkg_data.get('dependencies') or {}) or 'tailwindcss' in (pkg_data.get('devDependencies') or {}):
+                            css = provider._apply_tailwind_theme(css)
+                except Exception:
+                    pass
+
+            os.makedirs(tokens_dir, exist_ok=True)
+            with open(tokens_file, 'w', encoding='utf-8') as f:
+                f.write(css)
+
+            # Update Google Fonts link in index.html if present
+            index_path = os.path.join(ws_path, 'index.html')
+            if os.path.exists(index_path):
+                try:
+                    with open(index_path, 'r', encoding='utf-8') as inf:
+                        html_content = inf.read()
+                    fonts_url = provider._google_fonts_css_url([font_heading, font_body])
+                    new_html = re.sub(
+                        r'https://fonts\.googleapis\.com/css2\?[^"\']+',
+                        fonts_url,
+                        html_content
+                    )
+                    if new_html != html_content:
+                        with open(index_path, 'w', encoding='utf-8') as inf:
+                            inf.write(new_html)
+                except Exception as e:
+                    _logger.warning("Could not patch Google Fonts URL in index.html: %s", e)
+
+            return True
+        except Exception as e:
+            _logger.error("Failed to materialize theme tokens: %s", e)
+            return False
+
+    @api.model
+    def undo_mutation(self, session):
+        """Phase 50I & Phase 53: Canonical Undo."""
+        current_version = session.active_version_id
+        if not current_version or not current_version.parent_version_id:
+            return False
+            
+        session.write({'active_version_id': current_version.parent_version_id.id})
+        self._emit_event(session, 'version.restored', f"Undo: reverted to version {session.active_version_id.version_uuid}")
+        
+        # Phase 53: Re-materialize theme tokens if present on reverted version
+        reverted_version = session.active_version_id
+        if reverted_version and reverted_version.theme_data:
+            try:
+                import json
+                self._materialize_theme_tokens(session, json.loads(reverted_version.theme_data))
+            except Exception as e:
+                _logger.warning("Failed to materialize undone theme tokens: %s", e)
+
+        self.run_generation(session, mode='MUTATION')
+        return True
+        
+    @api.model
+    def redo_mutation(self, session):
+        """Phase 50I & Phase 53: Canonical Redo. Automatically selects the most recently created child version for branch linear semantics."""
+        current_version = session.active_version_id
+        if not current_version:
+            return False
+            
+        # Due to model _order = 'create_date desc, version_number desc', this inherently picks the latest mutation branch.
+        child_version = self.env['nexora.builder.workspace.version'].search(
+            [('parent_version_id', '=', current_version.id), ('session_id', '=', session.id)],
+            limit=1
+        )
+        
+        if not child_version:
+            return False
+            
+        session.write({'active_version_id': child_version.id})
+        self._emit_event(session, 'version.restored', f"Redo: forwarded to version {child_version.version_uuid}")
+        
+        # Phase 53: Re-materialize theme tokens if present on redone version
+        if child_version.theme_data:
+            try:
+                import json
+                self._materialize_theme_tokens(session, json.loads(child_version.theme_data))
+            except Exception as e:
+                _logger.warning("Failed to materialize redone theme tokens: %s", e)
+
+        self.run_generation(session, mode='MUTATION')
         return True
 
     @api.model
@@ -872,6 +1579,8 @@ class BuilderSessionService(models.AbstractModel):
     @api.model
     def _emit_event(self, session, event_type, message, runtime=None, runtime_type='session'):
         """Emit a lifecycle event."""
+        if self.env.context.get('nexora_review_simulated') is True:
+            message = 'SIMULATED — ' + str(message)
         try:
             with self.env.cr.savepoint():
                 r_type = runtime_type

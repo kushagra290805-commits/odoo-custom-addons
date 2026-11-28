@@ -249,6 +249,21 @@ def capture_route(context, base_url, route, timeout_ms, evidence_dir, deadline, 
             pass
 
         try:
+            ev["presentation"] = page.evaluate("""() => ({
+                viewport_width: innerWidth,
+                client_width: document.documentElement.clientWidth,
+                scroll_width: document.documentElement.scrollWidth,
+                horizontal_overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+                hero_padding: document.querySelector('.hero') ? parseFloat(getComputedStyle(document.querySelector('.hero')).paddingTop) : null,
+                images: Array.from(document.images).slice(0,8).map(i => ({alt:i.alt.slice(0,120), loaded:i.complete && i.naturalWidth>0,
+                    width:Math.round(i.getBoundingClientRect().width),height:Math.round(i.getBoundingClientRect().height)})),
+                service_pairs: Array.from(document.querySelectorAll('section[aria-label="services section"] h3')).slice(0,8).map(h => ({
+                    title:h.textContent.trim().slice(0,120),body:(h.parentElement.querySelector('p')?.textContent || '').trim().slice(0,180)}))
+            })""")
+        except Exception:
+            ev["presentation"] = {"unavailable":True}
+
+        try:
             safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in route.strip("/")) or "home"
             shot_path = os.path.join(evidence_dir, "route_" + safe_name + ".png")
             page.screenshot(type="png", path=shot_path)
@@ -569,7 +584,8 @@ if __name__ == "__main__":
                 f.write(script_content)
                 
             # Execute EXCLUSIVELY through ExecutionSandboxService
-            cmd = ["python", script_path]
+            import sys
+            cmd = [sys.executable, script_path]
             res = sandbox.execute_local(cmd, timeout=timeout)
             
             stdout = res.get('stdout') or ''

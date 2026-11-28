@@ -494,10 +494,11 @@ class ClientEnvironmentService(models.AbstractModel):
         """Control plane: issue (or rotate) the client API token.
 
         :return: dict with the plaintext token (shown ONCE) and expiry.
-        Only a SHA-256 hash is stored. Rotation invalidates the previous
+        A SHA-256 hash authenticates requests; an encrypted copy supports the
+        backend-only preview handoff. Rotation invalidates the previous
         token immediately (single active token per environment).
-        Privileged: agency system-group only (operators); the BFF never
-        calls this — client routes only consume token-authenticated reads.
+        Privileged control plane. Console operations discard the one-time
+        plaintext result before returning safe metadata.
         """
         import hashlib
         import secrets
@@ -505,8 +506,7 @@ class ClientEnvironmentService(models.AbstractModel):
         from odoo import fields as odoo_fields
         from odoo.exceptions import AccessError
 
-        if not self.env.su and not self.env.user.has_group('base.group_system'):
-            raise AccessError('Administrator privileges required to issue client API tokens.')
+        self.env['nexora.provider.registry']._require_provider_admin()
 
         env_record = self.env['nexora.client_environment'].browse(env_id).exists()
         if not env_record:
@@ -522,23 +522,113 @@ class ClientEnvironmentService(models.AbstractModel):
 
         token = self.CLIENT_API_TOKEN_PREFIX + secrets.token_urlsafe(32)
         now = odoo_fields.Datetime.now()
-        import odoo
-        with self.env.registry.cursor() as new_cr:
-            new_env = odoo.api.Environment(new_cr, self.env.uid, self.env.context)
-            env_record_isolated = new_env['nexora.client_environment'].browse(env_id)
-            env_record_isolated.sudo().write({
+        from odoo.addons.nexora_studio.services.connector.credentials.odoo_secrets_provider import OdooSecretsProvider
+        encrypted_token = OdooSecretsProvider(env=self.env)._encrypt(token)
+        # Credential, binding and audit share the caller's transaction. A
+        # failed control operation must not invalidate a working credential.
+        env_record.sudo().write({
                 'client_api_token_hash': hashlib.sha256(token.encode('utf-8')).hexdigest(),
+                'encrypted_client_api_token': encrypted_token,
                 'client_api_token_issued_at': now,
                 'client_api_token_expires_at': now + timedelta(days=ttl),
                 'client_api_token_active': True,
-            })
+        })
 
         _logger.info(
-            'Client API token issued for environment %s (env_id=%s, ttl_days=%s) [isolated tx]',
+            'Client API token issued for environment %s (env_id=%s, ttl_days=%s)',
             env_record.name, env_record.id, ttl,
         )
-        # Plaintext is returned exactly ONCE; only the hash is stored.
+        # Legacy explicit issuer contract; Console never forwards this value.
         return {'token': token, 'expires_at': str(now + timedelta(days=ttl))}
+
+    @api.model
+    def configure_project_lead_environment(self, project_id, environment_id, actor_id, operation='bind'):
+        """Admin control plane: bind/issue/rotate for this exact project.
+
+        Plaintext stays inside this Odoo process. It is encrypted before
+        the control transaction commits and is
+        never part of the returned safe status or audit event.
+        """
+        from odoo.exceptions import AccessError
+        actor = self.env['nexora.provider.registry']._console_actor(actor_id)
+        if type(project_id) is not int or type(environment_id) is not int:
+            raise ValidationError(_('Project and environment IDs must be integers.'))
+        project = self.env['nexora.project'].sudo().browse(int(project_id)).exists()
+        record = self.env['nexora.client_environment'].sudo().browse(int(environment_id)).exists()
+        if not project or not record:
+            raise ValidationError(_('Project or environment not found.'))
+        if record.project_id.id != project.id:
+            raise AccessError(_('Environment does not belong to this project.'))
+        if record.status != 'ready':
+            raise ValidationError(_('Lead capture requires a ready client environment.'))
+        capabilities = self._client_authorized_capabilities(record)
+        if 'leads' not in capabilities or not self._client_module_installed(record.db_name, 'crm'):
+            raise ValidationError(_('This environment is not verified for lead capture.'))
+        if operation == 'bind':
+            project.sudo().write({'lead_environment_id': record.id})
+            result = {'operation': 'lead_environment_bound'}
+        elif operation in ('issue', 'rotate'):
+            self.env.cr.execute('SELECT id FROM nexora_client_environment WHERE id = %s FOR UPDATE', [record.id])
+            record.invalidate_recordset(['client_api_token_active', 'client_api_token_hash'])
+            if operation == 'issue' and (record.client_api_token_active or record.client_api_token_hash):
+                raise ValidationError(_('A credential already exists; use the explicit rotation action.'))
+            if operation == 'rotate' and not record.client_api_token_active:
+                raise ValidationError(_('No active credential exists to rotate; use initial issuance.'))
+            issued = self.issue_client_api_token(record.id)
+            if project.lead_environment_id.id != record.id:
+                project.sudo().write({'lead_environment_id': record.id})
+            result = {'operation': 'credential_issued' if operation == 'issue' else 'credential_rotated',
+                      'expires_at': issued['expires_at']}
+        else:
+            raise ValidationError(_('Unsupported lead configuration operation.'))
+        self.env['nexora.runtime_event'].sudo().create({
+            'project_id': project.id, 'client_environment_id': record.id,
+            'runtime_type': 'lead_configuration',
+            'event_type': 'environment.lead_configuration.changed',
+            'message': json.dumps({'operation': result['operation'], 'actor_id': actor.id,
+                                   'environment_id': record.id}),
+        })
+        # Never return the one-time plaintext token beyond the server-side
+        # control operation. The existing issuer's plaintext is discarded.
+        return result
+
+    @api.model
+    def get_project_lead_environment(self, project_id):
+        self.env['nexora.provider.registry']._require_provider_admin()
+        project = self.env['nexora.project'].sudo().browse(int(project_id)).exists()
+        record = project.lead_environment_id if project else self.env['nexora.client_environment']
+        if not record:
+            return {'environment_id': False}
+        return {'environment_id': record.id, 'project_id': project.id,
+                'status': record.status, 'has_token': bool(record.client_api_token_active and record.encrypted_client_api_token),
+                'has_active_token': bool(record.client_api_token_active),
+                'expires_at': str(record.client_api_token_expires_at or '')}
+
+    @api.model
+    def _get_project_lead_runtime_token(self, session_id):
+        """Internal server-only resolution from numeric session/project links."""
+        session = self.env['nexora.builder_session'].sudo().browse(int(session_id)).exists()
+        project = session.project_id if session else False
+        record = project.lead_environment_id if project else False
+        if not record:
+            return False
+        if record.project_id.id != project.id or record.status != 'ready':
+            raise ValidationError(_('Bound lead environment failed project ownership or readiness checks.'))
+        if ('leads' not in self._client_authorized_capabilities(record)
+                or not self._client_module_installed(record.db_name, 'crm')):
+            raise ValidationError(_('Bound environment no longer has verified lead capability.'))
+        if not record.client_api_token_active or not record.encrypted_client_api_token:
+            return False
+        token = self._decrypt_client_api_token(record.encrypted_client_api_token)
+        verified, error = self._client_api_prelude(token, capability='leads')
+        if error or verified.id != record.id or verified.project_id.id != project.id:
+            raise ValidationError(_('Bound lead credential failed validation.'))
+        return token
+
+    @api.model
+    def _decrypt_client_api_token(self, encrypted):
+        from odoo.addons.nexora_studio.services.connector.credentials.odoo_secrets_provider import OdooSecretsProvider
+        return OdooSecretsProvider(env=self.env)._decrypt(encrypted)
 
     @api.model
     def revoke_client_api_token(self, env_id):
@@ -553,6 +643,7 @@ class ClientEnvironmentService(models.AbstractModel):
             raise ValidationError(_('Environment not found.'))
         env_record.sudo().write({
             'client_api_token_hash': False,
+            'encrypted_client_api_token': False,
             'client_api_token_active': False,
             'client_api_token_expires_at': False,
         })
@@ -991,6 +1082,9 @@ class ClientEnvironmentService(models.AbstractModel):
                 return None, False
             return value.strip(), True
 
+        if set(payload) - {'name', 'email', 'phone', 'message', 'consent'}:
+            return self._client_error('CLIENT_REQUEST_INVALID')
+
         name, ok = _clean_str(payload.get('name'), 'name', 200, required=True)
         if not ok:
             return self._client_error('CLIENT_REQUEST_INVALID')
@@ -1003,6 +1097,9 @@ class ClientEnvironmentService(models.AbstractModel):
         message, ok = _clean_str(payload.get('message'), 'message', 4000)
         if not ok:
             return self._client_error('CLIENT_REQUEST_INVALID')
+        consent = payload.get('consent')
+        if consent is not True:
+            return self._client_error('CLIENT_REQUEST_INVALID')
 
         vals = {'name': name}
         if email:
@@ -1011,6 +1108,12 @@ class ClientEnvironmentService(models.AbstractModel):
             vals['phone'] = phone
         if message:
             vals['description'] = message
+        if consent is True:
+            # Existing submission owner/record; server-authored evidence,
+            # never client-supplied time or claimed appointment confirmation.
+            stamp = odoo.fields.Datetime.now()
+            evidence = f'Enquiry contact consent v1 acknowledged at {stamp} UTC. Text: I consent to being contacted about this enquiry.'
+            vals['description'] = (vals.get('description') or '') + '\n\n' + evidence
         try:
             registry, cursor, EnvironmentCls = self._client_registry_env(env_record.db_name)
             with cursor as cr:

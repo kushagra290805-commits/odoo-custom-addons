@@ -52,16 +52,27 @@ class ArchitectureEngine(BaseGenerationEngine):
             from odoo.addons.nexora_studio.services.design.page_patterns import pattern_sections
             page_pattern = artifact.generation_metadata.get("page_pattern")
 
+            # Track if pattern changed to know when to rebuild layout
+            last_pattern = artifact.generation_metadata.get("architecture_last_pattern")
+            pattern_changed = last_pattern != (page_pattern or {}).get("id")
+
             # Root layout wrapper
             component_hierarchy["layout_root"] = {
                 "type": "wrapper",
                 "children": ["site_header", "page_content", "site_footer"]
             }
 
+            import uuid
+            existing_hierarchy = getattr(artifact.architecture, "component_hierarchy", {}) or {}
+
             for path in hierarchy:
                 # Handle layout_root which may be in hierarchy
                 if path == "layout_root": continue
                 page_id = f"page_{path.replace('/', '_').strip('_') or 'home'}"
+
+                existing_page = existing_hierarchy.get(page_id)
+                # We always reconcile the new desired pattern sections against the existing page layout
+                # to preserve canonical identity across additions, deletions, duplications, and reordering.
 
                 # Phase 47.40: page-purpose-aware composition — secondary
                 # pages resolve their section sequence from the pattern's
@@ -79,14 +90,38 @@ class ArchitectureEngine(BaseGenerationEngine):
                 # and other pages are unchanged.
                 capabilities = list(
                     getattr(artifact.requirements, 'capabilities', None) or [])
-                if (path == '/contact' and 'leads' in capabilities
-                        and 'ContactForm' not in sections):
+                has_booking_lead = any(c in capabilities for c in ('leads', 'bookings', 'appointments', 'contacts'))
+                is_contact_or_booking = path in ('/contact', '/appointment', '/booking')
+                if is_contact_or_booking and has_booking_lead and 'ContactForm' not in sections:
                     sections = sections + ['ContactForm']
+
+                # Phase 50A: Structural Instance Reconciliation
+                section_instances = []
+                if existing_page and existing_page.get("section_instances"):
+                    old_sections = existing_page.get("sections", [])
+                    old_instances = existing_page.get("section_instances", [])
+                    
+                    # Group available existing IDs by section type
+                    from collections import defaultdict
+                    available_instances = defaultdict(list)
+                    for sec, inst in zip(old_sections, old_instances):
+                        available_instances[sec].append(inst)
+                        
+                    for sec in sections:
+                        if available_instances[sec]:
+                            # Pop the first available existing ID for this section type
+                            section_instances.append(available_instances[sec].pop(0))
+                        else:
+                            # Generate a brand new ID for newly inserted instances
+                            section_instances.append(f"inst_{str(uuid.uuid4())[:12]}")
+                else:
+                    section_instances = [f"inst_{str(uuid.uuid4())[:12]}" for _ in sections]
 
                 component_hierarchy[page_id] = {
                     "type": "page",
                     "path": path,
-                    "sections": sections
+                    "sections": sections,
+                    "section_instances": section_instances
                 }
                 relationships.append({
                     "from": "layout_root",
@@ -104,6 +139,7 @@ class ArchitectureEngine(BaseGenerationEngine):
             pattern_meta = {
                 "architecture_normalized": True,
                 "page_pattern": (page_pattern or {}).get("id"),
+                "architecture_last_pattern": (page_pattern or {}).get("id"),
             }
             return EngineExecutionResult(success=True, artifact=artifact.evolve(architecture=model), metadata=pattern_meta, error=None)
             

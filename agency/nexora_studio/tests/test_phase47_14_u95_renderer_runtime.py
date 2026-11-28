@@ -158,8 +158,8 @@ class TestU95OwnershipArchitecture(unittest.TestCase):
         ctx_src = _src('services/generation/core/generation_context.py')
         self.assertNotIn('RENDERER_VALIDATED', ctx_src)
         pipe_src = _src('services/generation/pipeline/website_generation_pipeline.py')
-        self.assertIn("GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.BROWSER_VALIDATED)", pipe_src)
-        self.assertIn('GenerationState.BROWSER_VALIDATED: (OptimizationEngine(orchestrator), GenerationState.DEPLOYMENT_READY)', pipe_src)
+        self.assertIn("GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.DEPLOYMENT_READY)", pipe_src)
+        self.assertIn('GenerationState.CONTENT_GENERATED: (OptimizationEngine(orchestrator), GenerationState.OPTIMIZATION_COMPLETED)', pipe_src)
 
     def test_renderer_identity_comes_from_design_contract_only(self):
         # Spec §6: identity from artifact.design provider contract — never

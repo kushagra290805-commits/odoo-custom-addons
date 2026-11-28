@@ -28,6 +28,10 @@ sessions.manage           SessionsPage → Force Logout button      Force-logout
 audit.read                AuditPage                               Read audit log entries
 odoo.backend.access       (informational, not enforced in React)  Full Odoo backend access
 odoo.backend.access_limited (informational)                       Limited Odoo backend access
+portal.access             ClientPortalLayout                      User may access the client portal
+portal.projects.read      ClientProjectsView                      Read own client projects
+portal.briefs.write       ClientBriefForm                         Submit project briefs and revisions
+portal.approvals.manage   ClientMilestoneApproval                 Approve project deliverables
 """
 import logging
 
@@ -80,6 +84,12 @@ _GROUP_PERMISSION_MAP: dict[str, list[str]] = {
         "projects.read",
         "templates.read",
     ],
+    "nexora_studio.group_nexora_client": [
+        "portal.access",
+        "portal.projects.read",
+        "portal.briefs.write",
+        "portal.approvals.manage",
+    ],
 }
 
 _ROLE_MAP: dict[str, str] = {
@@ -87,6 +97,7 @@ _ROLE_MAP: dict[str, str] = {
     "nexora_studio.group_nexora_admin": "admin",
     "nexora_studio.group_nexora_developer": "developer",
     "nexora_studio.group_nexora_viewer": "viewer",
+    "nexora_studio.group_nexora_client": "client",
 }
 
 

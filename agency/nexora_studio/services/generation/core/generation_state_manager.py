@@ -192,6 +192,66 @@ class GenerationStateManager:
                 f"Invalid generation checkpoint for {context_id}: {exc}"
             ) from exc
 
+    # Generation-metadata keys required to re-materialize a workspace
+    # deterministically (consumed by CodeGenerationEngine). Persisted in the
+    # durable workspace snapshot by WorkspaceGeneratorEngine.
+    SNAPSHOT_GENERATION_METADATA_KEYS = ('page_pattern', 'visual_direction')
+
+    @staticmethod
+    def hydrate_artifact_from_snapshot(artifact: Any, snapshot: Any) -> Any:
+        """Restore generated website state from the durable workspace snapshot.
+
+        Checkpoints are process-local and owned by a single coordinator
+        instance, so a MUTATION run (new coordinator) has no checkpoint and
+        would otherwise re-materialize from a blank artifact — replacing the
+        generated business content with placeholders. The snapshot written by
+        WorkspaceGeneratorEngine (``.nexora/workspace_meta.json``) is the
+        durable record of the last full generation for this workspace.
+
+        Tolerant by design: unknown keys are ignored, missing/invalid
+        sections keep the artifact's current value. Returns the (possibly
+        unchanged) artifact; never raises.
+        """
+        from odoo.addons.nexora_studio.services.generation.core.generation_context import (
+            ArchitectureModel, Assets, ComponentTree, Content, RequirementModel,
+            TemplateResolution, Theme,
+        )
+        if not isinstance(snapshot, dict) or 'schema_version' not in snapshot:
+            return artifact
+
+        def restore(model, raw, current):
+            if not isinstance(raw, dict):
+                return current
+            allowed = {item.name for item in fields(model)}
+            try:
+                return model(**{k: deepcopy(v) for k, v in raw.items() if k in allowed})
+            except Exception as exc:  # pragma: no cover - defensive
+                _logger.warning("Snapshot section %s not restorable: %s", model.__name__, exc)
+                return current
+
+        kwargs = {
+            'requirements': restore(RequirementModel, snapshot.get('requirements'), artifact.requirements),
+            'architecture': restore(ArchitectureModel, snapshot.get('architecture'), artifact.architecture),
+            'component_tree': restore(ComponentTree, snapshot.get('component_tree'), artifact.component_tree),
+            'theme': restore(Theme, snapshot.get('theme'), artifact.theme),
+            'assets': restore(Assets, snapshot.get('assets'), artifact.assets),
+            'content': restore(Content, snapshot.get('content'), artifact.content),
+            'template': restore(TemplateResolution, snapshot.get('template'), artifact.template),
+        }
+        if isinstance(snapshot.get('design'), dict):
+            kwargs['design'] = deepcopy(snapshot['design'])
+
+        gen_meta = dict(artifact.generation_metadata or {})
+        if isinstance(snapshot.get('blueprint'), dict) and snapshot['blueprint']:
+            gen_meta.setdefault('modular_blueprint', deepcopy(snapshot['blueprint']))
+        persisted = snapshot.get('generation_metadata')
+        if isinstance(persisted, dict):
+            for key in GenerationStateManager.SNAPSHOT_GENERATION_METADATA_KEYS:
+                if key in persisted and key not in gen_meta:
+                    gen_meta[key] = deepcopy(persisted[key])
+        kwargs['generation_metadata'] = gen_meta
+        return artifact.evolve(**kwargs)
+
     def update_progress(
         self,
         context: GenerationContext,

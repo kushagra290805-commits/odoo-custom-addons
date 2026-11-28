@@ -28,55 +28,120 @@ class TelemetryRecorder(models.AbstractModel):
         
         end_ts = fields.Datetime.now()
         
-        provider = result.get('provider', ctx.provider)
-        model = result.get('model', ctx.model)
+        provider = result.get('provider') or ctx.provider
+        if provider == 'generic_openai' and ctx.provider:
+            provider = ctx.provider
+        model = result.get('model') or ctx.model
+        reported_model = result.get('reported_model') or None
         
-        prompt_tokens = result.get('prompt_tokens', 0)
-        completion_tokens = result.get('completion_tokens', 0)
-        total_tokens = result.get('total_tokens', result.get('token_usage', 0))
+        raw_prompt = result.get('prompt_tokens')
+        raw_completion = result.get('completion_tokens')
+        raw_total = result.get('total_tokens') if result.get('total_tokens') is not None else result.get('token_usage')
+        
+        usage_source = result.get('usage_source') or (
+            'provider_reported' if (raw_prompt is not None or raw_completion is not None or raw_total is not None) else 'unavailable'
+        )
+        has_usage = (usage_source != 'unavailable') and (raw_prompt is not None or raw_completion is not None or raw_total is not None)
+        
+        prompt_tokens = int(raw_prompt) if (has_usage and raw_prompt is not None) else 0
+        completion_tokens = int(raw_completion) if (has_usage and raw_completion is not None) else 0
+        total_tokens = int(raw_total if raw_total is not None else (prompt_tokens + completion_tokens)) if has_usage else 0
         
         status = 'failed' if result.get('error') else 'success'
-        error_msg = result.get('error', '')
+        error_msg = result.get('error') or ''
+        failure_cls = result.get('failure_classification') or ('PROVIDER_ERROR' if status == 'failed' else False)
+        actual_retries = int(result.get('retry_count', 0) or 0)
         
-        # 1. Lookup Cost
+        # 1. Lookup Cost (prefer provider-reported cost if > 0, else compute from catalog USD/1k pricing)
+        provider_reported_cost = float(result.get('cost') or 0.0)
         cost = 0.0
-        catalog_model = self.env['nexora.ai_model_catalog'].search([
+        cost_source = 'untracked'
+        catalog_model = self.env['nexora.ai_model_catalog'].sudo().search([
             ('provider', '=', provider),
             ('model_id', '=', model)
         ], limit=1)
-        if catalog_model:
-            cost = (prompt_tokens / 1000.0 * catalog_model.price_prompt) + \
-                   (completion_tokens / 1000.0 * catalog_model.price_completion)
+        if status == 'failed' and not has_usage:
+            cost = 0.0
+            cost_source = 'untracked'
+        elif provider_reported_cost > 0.0:
+            cost = provider_reported_cost
+            cost_source = 'provider_reported'
+        elif has_usage and catalog_model and (catalog_model.price_prompt > 0.0 or catalog_model.price_completion > 0.0):
+            if raw_prompt is not None and raw_completion is not None:
+                cost = (prompt_tokens / 1000.0 * catalog_model.price_prompt) + \
+                       (completion_tokens / 1000.0 * catalog_model.price_completion)
+                cost_source = 'catalog_estimated'
+            elif total_tokens > 0:
+                cost = (total_tokens / 1000.0 * catalog_model.price_prompt)
+                cost_source = 'catalog_estimated_total_only'
+        elif catalog_model and catalog_model.is_free:
+            cost = 0.0
+            cost_source = 'free_tier'
+
+        result['cost'] = round(cost, 6) if cost_source != 'untracked' else None
+        result['cost_source'] = cost_source
+
+        corr = ctx.correlation_metadata if getattr(ctx, 'correlation_metadata', None) else {}
+        execution_role = corr.get('execution_role') or (
+            'supervisor' if getattr(ctx, 'capability', '') in ('supervisor_prepare', 'supervisor_evaluate') else 'executor'
+        )
+        requested_model = corr.get('requested_model') or getattr(ctx, 'model', '') or model
+        is_confirmed = False  # Reported metadata cannot independently establish model identity
 
         # 2. Write to Execution History
         history_vals = {
             'execution_id': ctx.execution_id,
             'request_id': ctx.request_id,
             'job_id': ctx.job_id if ctx.job_id else False,
-            'workspace_id': ctx.correlation_metadata.get('workspace_id') if ctx.correlation_metadata else False,
+            'workspace_id': corr.get('workspace_id') if corr else False,
             'project_id': ctx.project_id if ctx.project_id else False,
             'builder_session_id': ctx.builder_session_id if ctx.builder_session_id else False,
             'provider': provider,
             'model': model,
+            'requested_model': requested_model,
+            'resolved_model': model,
+            'reported_model': reported_model or False,
+            'usage_source': usage_source,
             'latency': execution_time,
-            'retry_count': ctx.retries,
+            'retry_count': actual_retries,
             'status': status,
+            'failure_classification': failure_cls,
             'error_message': error_msg,
-            'cost': cost,
-            'token_usage': total_tokens,
-            'prompt_tokens': prompt_tokens,
-            'completion_tokens': completion_tokens,
-            'execution_type': ctx.correlation_metadata.get('execution_type', 'chat') if ctx.correlation_metadata else 'chat',
-            'is_streaming': ctx.correlation_metadata.get('is_streaming', False) if ctx.correlation_metadata else False,
-            'cache_hit': ctx.correlation_metadata.get('cache_hit', False) if ctx.correlation_metadata else False,
+            'cost': round(cost, 6) if cost_source != 'untracked' else 0.0,
+            'token_usage': total_tokens if has_usage else 0,
+            'prompt_tokens': prompt_tokens if has_usage else 0,
+            'completion_tokens': completion_tokens if has_usage else 0,
+            'execution_type': corr.get('execution_type', 'chat') if corr else 'chat',
+            'is_streaming': corr.get('is_streaming', False) if corr else False,
+            'cache_hit': corr.get('cache_hit', False) if corr else False,
             'started_at': start_ts,
             'finished_at': end_ts,
         }
         
+        import json
+        import dataclasses
+        trace_dict = {}
         if hasattr(ctx, 'resolution_trace') and ctx.resolution_trace:
-            import json
-            import dataclasses
-            history_vals['resolution_trace'] = json.dumps(dataclasses.asdict(ctx.resolution_trace))
+            try:
+                trace_dict = dataclasses.asdict(ctx.resolution_trace)
+            except Exception:
+                trace_dict = {}
+        trace_dict.update({
+            'execution_role': execution_role,
+            'task_type': corr.get('task_type') or getattr(ctx, 'capability', ''),
+            'requested_model': requested_model,
+            'selected_model': model,
+            'reported_model': reported_model,
+            'is_confirmed': is_confirmed,
+            'usage_source': usage_source,
+            'cost_source': cost_source,
+            'finish_reason': result.get('finish_reason'),
+            'has_usage': has_usage,
+            'provider_response_id': result.get('provider_response_id'),
+            'provider_usage': {'prompt_tokens': raw_prompt, 'completion_tokens': raw_completion, 'total_tokens': raw_total},
+            'token_availability': {'prompt_tokens': raw_prompt is not None, 'completion_tokens': raw_completion is not None, 'total_tokens': raw_total is not None or (raw_prompt is not None and raw_completion is not None)},
+        })
+        history_vals['resolution_trace'] = json.dumps(trace_dict)
             
         history = self.env['nexora.ai_execution_history'].sudo().create(history_vals)
         

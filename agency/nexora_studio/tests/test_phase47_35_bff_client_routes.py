@@ -157,7 +157,7 @@ class TestClientRoutes(unittest.TestCase):
     def test_lead_creation_delegation(self):
         payload = {'ok': True, 'lead_id': 42}
         mock = _client_call_mock([payload])
-        body = {'name': 'John', 'email': 'j@x.com', 'phone': '123', 'message': 'hi'}
+        body = {'name': 'John', 'email': 'j@x.com', 'phone': '123', 'message': 'hi', 'consent': True}
         with self._with_client(mock):
             r = self.tc.post('/api/v1/client/leads', json=body,
                              headers={'Authorization': 'Bearer ' + TOKEN})
@@ -165,8 +165,7 @@ class TestClientRoutes(unittest.TestCase):
         args = mock.call.call_args[0]
         self.assertEqual(args[1], 'client_api_create_lead')
         self.assertEqual(args[2][0], TOKEN)
-        # Whitelist: only name/email/phone/message are forwarded.
-        self.assertEqual(sorted(args[2][1].keys()), ['email', 'message', 'name', 'phone'])
+        self.assertEqual(sorted(args[2][1].keys()), ['consent', 'email', 'message', 'name', 'phone'])
 
     def test_lead_payload_validation(self):
         for bad in ({}, {'name': ''}, {'name': 'x' * 500}):
@@ -175,19 +174,16 @@ class TestClientRoutes(unittest.TestCase):
             self.assertEqual(r.status_code, 422, bad)
 
     def test_lead_extra_fields_never_forwarded(self):
-        # Extra/hostile fields are IGNORED (pydantic whitelist): they never
-        # reach Odoo — arbitrary model/method/db access is impossible.
+        # Extra/hostile selectors are rejected before the Odoo boundary.
         mock = _client_call_mock([{'ok': True, 'lead_id': 1}])
-        body = {'name': 'ok', 'evil_field': 1,
+        body = {'name': 'ok', 'consent': True, 'evil_field': 1,
                 'model': 'res.partner', 'method': 'create',
                 'db_name': 'nexora_studio', 'args': ['DROP TABLE']}
         with self._with_client(mock):
             r = self.tc.post('/api/v1/client/leads', json=body,
                              headers={'Authorization': 'Bearer ' + TOKEN})
-        self.assertEqual(r.status_code, 200)
-        forwarded = mock.call.call_args[0][2][1]
-        self.assertEqual(forwarded, {'name': 'ok', 'email': None,
-                                     'phone': None, 'message': None})
+        self.assertEqual(r.status_code, 422)
+        mock.call.assert_not_called()
 
     def test_health_route(self):
         with self._with_client(_client_call_mock(

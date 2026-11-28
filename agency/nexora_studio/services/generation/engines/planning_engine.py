@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, List, Dict
 from odoo.addons.nexora_studio.services.generation.engines.base_engine import BaseGenerationEngine
 from odoo.addons.nexora_studio.services.generation.core.generation_context import WebsiteGenerationArtifact
@@ -65,8 +66,8 @@ class PlanningEngine(BaseGenerationEngine):
         # and structural section names; we override hierarchy here with real URL routes so the
         # ArchitectureEngine and ContentEngine receive correct page paths (e.g. "/", "/pricing").
         domain = artifact.requirements.domain
-        domain_pages = DOMAIN_TEMPLATES.get(domain, [{"path": "/", "name": "Home"}])
-        modular_blueprint.layout.hierarchy = [p["path"] for p in domain_pages]
+        goals = getattr(artifact.requirements, 'goals', []) or []
+        modular_blueprint.layout.hierarchy = self._resolve_page_hierarchy(domain, goals)
 
         if domain == "SaaS":
             modular_blueprint.layout.strategy = "Sidebar"
@@ -134,3 +135,68 @@ class PlanningEngine(BaseGenerationEngine):
             metadata=metadata,
             error=None
         )
+
+    @staticmethod
+    def _resolve_page_hierarchy(domain: str, goals: List[str]) -> List[str]:
+        """Derive authoritative route hierarchy from requested brief goals
+        reconciled against standard domain routes. Preserves requested pages,
+        guarantees '/' is root, and falls back to DOMAIN_TEMPLATES when goals
+        are absent."""
+        if not goals:
+            domain_pages = DOMAIN_TEMPLATES.get(domain, [{"path": "/", "name": "Home"}])
+            return [p["path"] for p in domain_pages]
+
+        page_name_to_route = {
+            'home': '/',
+            'services': '/services',
+            'treatments': '/services',
+            'procedures': '/services',
+            'offerings': '/services',
+            'doctors': '/doctors',
+            'dentists': '/doctors',
+            'team': '/doctors',
+            'staff': '/doctors',
+            'practitioners': '/doctors',
+            'pricing': '/pricing',
+            'plans': '/pricing',
+            'rates': '/pricing',
+            'fees': '/pricing',
+            'contact': '/contact',
+            'contact us': '/contact',
+            'appointment': '/appointment',
+            'appointments': '/appointment',
+            'booking': '/appointment',
+            'about': '/about',
+            'about us': '/about',
+            'products': '/products',
+            'shop': '/products',
+            'catalog': '/products',
+            'menu': '/menu',
+            'projects': '/projects',
+            'work': '/projects',
+            'portfolio': '/projects',
+            'blog': '/blog',
+            'faq': '/faq',
+        }
+
+        routes = []
+        for goal in goals:
+            raw = str(goal or '').strip()
+            if not raw:
+                continue
+            norm = re.sub(r'[^a-z0-9 ]+', '', raw.lower()).strip()
+            route = page_name_to_route.get(norm)
+            if not route:
+                slug = re.sub(r'[^a-z0-9]+', '-', raw.lower()).strip('-')
+                route = f"/{slug}" if slug else '/'
+            if route not in routes:
+                routes.append(route)
+
+        if '/' not in routes:
+            routes.insert(0, '/')
+        elif routes[0] != '/':
+            routes.remove('/')
+            routes.insert(0, '/')
+
+        return routes
+

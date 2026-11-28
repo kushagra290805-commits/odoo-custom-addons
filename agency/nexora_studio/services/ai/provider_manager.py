@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Provider Manager — single entry point for all AI operations.
+Provider Manager â€” single entry point for all AI operations.
 
 Replaces the legacy nexora.ai_provider_manager with a modular
 adapter-based architecture while preserving backward compatibility.
@@ -30,9 +30,9 @@ _PROVIDER_ADAPTER_OVERRIDE = {
 
 class AIProviderManager(models.AbstractModel):
     _name = 'nexora.ai_provider_manager'
-    _description = 'AI Provider Manager — modular adapter architecture'
+    _description = 'AI Provider Manager â€” modular adapter architecture'
 
-    # ── Adapter Registry ───────────────────────────────────────────
+    # â”€â”€ Adapter Registry â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @api.model
     def _get_adapters(self):
@@ -71,7 +71,7 @@ class AIProviderManager(models.AbstractModel):
         for key, adapter in self._get_adapters().items():
             available = False
             try:
-                credentials = ai_service.get_provider_credentials(key)
+                credentials = ai_service._get_provider_credentials(key)
                 available = adapter.is_available(credentials=credentials)
             except Exception:
                 pass
@@ -91,7 +91,7 @@ class AIProviderManager(models.AbstractModel):
             raise UserError(f'Unknown AI provider: {provider_key}')
         return adapter
 
-    # ── Routing ────────────────────────────────────────────────────
+    # â”€â”€ Routing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @api.model
     def route_request(self, task_type, prompt, parameters=None, ctx: AIExecutionContext = None):
@@ -159,6 +159,16 @@ class AIProviderManager(models.AbstractModel):
             parameters = {}
             
         if ctx is None:
+            role = parameters.get('execution_role') or (
+                'supervisor' if task_type in ('supervisor_prepare', 'supervisor_evaluate') else 'executor'
+            )
+            corr_meta = dict(parameters.get('correlation_metadata') or {})
+            corr_meta.setdefault('execution_role', role)
+            corr_meta.setdefault('task_type', task_type)
+            if parameters.get('provider'):
+                corr_meta.setdefault('requested_provider', parameters['provider'])
+            if parameters.get('model'):
+                corr_meta.setdefault('requested_model', parameters['model'])
             ctx = AIExecutionContext(
                 job_id=parameters.get('job_id', 0),
                 builder_session_id=parameters.get('builder_session_id', 0),
@@ -169,7 +179,8 @@ class AIProviderManager(models.AbstractModel):
                 max_tokens=parameters.get('max_tokens', 4096),
                 json_mode=parameters.get('json_mode', False),
                 timeout=parameters.get('timeout', 60),
-                retries=parameters.get('retries', 2)
+                retries=parameters.get('retries', 2),
+                correlation_metadata=corr_meta,
             )
 
         ai_service = self.env['nexora.ai_configuration_service']
@@ -205,7 +216,7 @@ class AIProviderManager(models.AbstractModel):
                 
                 # Layer 3 Validation: Ensure model is valid in catalog
                 self.validate_model(resolution.selected_provider, resolution.selected_model)
-                credentials = ai_service.get_provider_credentials(resolution.selected_provider)
+                credentials = ai_service._get_provider_credentials(resolution.selected_provider)
             
             # 2. Build Unified Execution Contract
             system_prompt = parameters.get('system_prompt', (
@@ -238,9 +249,11 @@ class AIProviderManager(models.AbstractModel):
                     return response
 
                 result = policy.execute(ctx, complete)
+                # Ensure canonical resolved provider/model replace generic adapter tags (e.g. 'generic_openai')
+                result['provider'] = resolution.selected_provider
+                result['model'] = resolution.selected_model
                 if explicit_selection:
-                    result.update(provider=resolution.selected_provider,
-                                  model=resolution.selected_model, fallback_occurred=False)
+                    result['fallback_occurred'] = False
                 
                 # Record telemetry
                 self._record_telemetry(ctx, result, start_time)
@@ -282,7 +295,7 @@ class AIProviderManager(models.AbstractModel):
             _logger.error("Failed to persist AI Execution Telemetry: %s", str(e))
 
 
-    # ── Audit Logging ──────────────────────────────────────────────
+    # â”€â”€ Audit Logging â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @api.model
     def log_audit(self, session_id, stage, provider, model, prompt,
@@ -305,7 +318,7 @@ class AIProviderManager(models.AbstractModel):
             'status': 'failed' if error else 'pending',
         })
 
-    # ── Catalog & Validation ───────────────────────────────────────
+    # â”€â”€ Catalog & Validation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @api.model
     def validate_model(self, provider_key, model_id):

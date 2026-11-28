@@ -11,7 +11,7 @@ class ComponentDiscoveryEngine(BaseGenerationEngine):
         required_types = set()
         component_hierarchy = artifact.architecture.component_hierarchy if hasattr(artifact.architecture, "component_hierarchy") else {}
         for comp_id, comp_data in component_hierarchy.items():
-            if comp_data.get("type") == "page":
+            if isinstance(comp_data, dict) and comp_data.get("type") == "page":
                 sections = comp_data.get("sections", [])
                 for section in sections:
                     required_types.add(section.lower())

@@ -42,7 +42,7 @@ class UnifiedProviderAPI(http.Controller):
     @http.route('/api/v1/providers/<string:provider_id>', type='http', auth='user', methods=['GET'], csrf=False)
     def get_provider(self, provider_id, **kwargs):
         provider = request.env['nexora.provider.registry'].sudo().search_read(
-            [('provider_id', '=', provider_id)], limit=1
+            [('provider_id', '=', provider_id)], ['provider_id', 'name', 'category', 'is_active', 'lifecycle_state'], limit=1
         )
         if not provider:
             return self._json_response({"error": "Provider not found"}, status=404)
@@ -105,6 +105,7 @@ class UnifiedProviderAPI(http.Controller):
     # 5. POST /api/v1/providers/<id>/enable
     @http.route('/api/v1/providers/<string:provider_id>/enable', type='http', auth='user', methods=['POST'], csrf=False)
     def enable_provider(self, provider_id, **kwargs):
+        request.env['nexora.provider.registry']._require_provider_admin()
         container = _get_container()
         if container:
             from ..services.providers.base_provider import ProviderPluginManager
@@ -125,6 +126,7 @@ class UnifiedProviderAPI(http.Controller):
     # 6. POST /api/v1/providers/<id>/disable
     @http.route('/api/v1/providers/<string:provider_id>/disable', type='http', auth='user', methods=['POST'], csrf=False)
     def disable_provider(self, provider_id, **kwargs):
+        request.env['nexora.provider.registry']._require_provider_admin()
         container = _get_container()
         if container:
             from ..services.providers.base_provider import ProviderPluginManager

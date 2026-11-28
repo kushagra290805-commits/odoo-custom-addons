@@ -3,6 +3,10 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from odoo.addons.nexora_studio.services.generation.engines.base_engine import BaseGenerationEngine, EngineExecutionResult
 from odoo.addons.nexora_studio.services.generation.core.generation_context import WebsiteGenerationArtifact
+from odoo.addons.nexora_studio.services.generation.core.editor_schema import (
+    validate_editor_props, resolve_spacing_token, resolve_radius_token,
+    resolve_shadow_token, resolve_color_ref,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -29,6 +33,7 @@ _SAFE_GLOBAL_IDENTIFIERS = {
     'URLSearchParams', 'Error', 'TypeError', 'fetch', 'setTimeout',
     'setInterval', 'clearTimeout', 'clearInterval', 'require',
     'undefined', 'arguments', 'this', 'Infinity', 'NaN', 'globalThis',
+    'true', 'false', 'null',
 }
 
 # ------------------------------------------------------------------
@@ -154,7 +159,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
             valid_routes = [
                 data.get('path', '/')
                 for data in component_hierarchy.values()
-                if data.get('type') == 'page'
+                if isinstance(data, dict) and data.get('type') == 'page'
             ]
             valid_routes = list(dict.fromkeys(valid_routes or ['/']))
 
@@ -198,7 +203,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 }
 
             for comp_id, comp_data in component_hierarchy.items():
-                if comp_data.get("type") != "page": continue
+                if not isinstance(comp_data, dict) or comp_data.get("type") != "page": continue
 
                 path = comp_data.get("path", "/")
                 filename = "index.tsx" if path == "/" else f"{path.strip('/')}.tsx"
@@ -206,6 +211,9 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 page_module_name = self._page_module_name(path)
                 section_modules = []
                 section_names = []
+                # Phase 50A: per-section nexora_id mapping for page assembly.
+                section_ids: Dict[str, str] = {}
+                section_styles: Dict[str, str] = {}
                 # Phase 47.23 (ADR-0075): per-page assembler state â€” known
                 # imports required by generated sections, and structured
                 # fallback evidence (mirrors ContentEngine's reporting).
@@ -213,6 +221,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
 
                 # Retrieve sections mapped for this page
                 sections = comp_data.get("sections", ["Hero", "Content"])
+                section_instances = comp_data.get("section_instances", [])
 
                 # Phase 47.18 (Part D): the ContentEngine artifact is the
                 # source of generated copy for this page's sections.
@@ -232,6 +241,42 @@ class CodeGenerationEngine(BaseGenerationEngine):
 
                 for section_index, section in enumerate(sections):
                     section_name = self._section_component_name(section, section_index)
+                    # Phase 50A: look up canonical nexora_id for this section via persistent instance UUID.
+                    instance_id = section_instances[section_index] if section_index < len(section_instances) else f"{path}#{section}-{section_index}"
+                    # The editor mutates canonical section instance IDs. A
+                    # separate component-tree render ID must not replace it
+                    # in DOM selection or editor-prop lookup.
+                    _nid = (instance_id if section_index < len(section_instances)
+                            and re.fullmatch(r'inst_[A-Za-z0-9_-]+', str(instance_id))
+                            else self._lookup_section_nexora_id(
+                                artifact, section, section_index, page_path=path, logical_name=instance_id))
+                    if _nid:
+                        section_ids[section_name] = _nid
+                        # Phase 50A Defect 2 Fix: Wire editor_props into CodeGenerationEngine
+                        eprops = (getattr(artifact.component_tree, 'editor_props', None) or {}).get(_nid)
+                        if eprops:
+                            style_dict = self._resolve_editor_overrides(
+                                eprops,
+                                artifact.theme.design_tokens,
+                                getattr(artifact.theme, 'colors', {}),
+                            )
+                            style_jsx = self._style_dict_to_jsx(style_dict)
+                            if style_jsx:
+                                section_styles[section_name] = style_jsx
+                        
+                        # Phase 50H: Apply transactional content overrides to the materialization payload
+                        if eprops and 'content' in eprops:
+                            if section_index < len(page_content):
+                                # Copy the list reference so we don't mutate the raw artifact globally
+                                if id(page_content) == id(getattr(artifact.content, 'pages', {}).get(path, {}).get('sections')):
+                                    page_content = list(page_content)
+                                
+                                new_section = dict(page_content[section_index])
+                                if eprops['content'].get('heading') is not None:
+                                    new_section['semantic_heading'] = eprops['content']['heading']
+                                if eprops['content'].get('body') is not None:
+                                    new_section['body'] = eprops['content']['body']
+                                page_content[section_index] = new_section
                     selected_component = self._find_selected_component(
                         artifact, section
                     )
@@ -246,7 +291,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
                             built = self._build_secondary_hero(
                                 section, section_name, page_content,
                                 section_index, hero_display, valid_routes,
-                                runtime, artifact=artifact)
+                                runtime, artifact=artifact, page_path=path)
                         section_code, section_imports, hero_mode = built
                         self._validate_section_module(
                             section_name, section_code,
@@ -420,6 +465,8 @@ class CodeGenerationEngine(BaseGenerationEngine):
                     page_module_name, section_modules, section_names,
                     extra_imports=page_imports, extra_tags=page_tags,
                     seo_title=page_seo.get('title'),
+                    section_ids=section_ids,
+                    section_styles=section_styles,
                 )
 
                 # 3. Page Review & Fix Loop
@@ -487,6 +534,10 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 metadata["stock_image_roles"] = sorted(stock_images.keys())
             if skipped_sections:
                 metadata["skipped_sections"] = skipped_sections
+            from ..core.review_diagnostics import artifact_identity, rendered_files_identity
+            artifact = artifact.evolve(generation_metadata={**artifact.generation_metadata,
+                'rendered_artifact_identity':artifact_identity(artifact),
+                'rendered_files_identity':rendered_files_identity(runtime.workspace.root)})
             return EngineExecutionResult(success=True, artifact=artifact, metadata=metadata, error=None)
 
         except Exception as e:
@@ -737,10 +788,25 @@ class CodeGenerationEngine(BaseGenerationEngine):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _route_label(path: str) -> str:
+    def _route_label(path: str, artifact: Optional[WebsiteGenerationArtifact] = None) -> str:
         segment = path.strip('/')
         if not segment:
             return 'Home'
+        if artifact and getattr(artifact, 'requirements', None):
+            goals = getattr(artifact.requirements, 'goals', []) or []
+            for goal in goals:
+                g_str = str(goal or '').strip()
+                g_lower = g_str.lower()
+                if path == '/services' and any(k in g_lower for k in ('treatment', 'procedure', 'service')):
+                    return g_str
+                if path == '/doctors' and any(k in g_lower for k in ('dentist', 'doctor', 'specialist', 'team', 'staff')):
+                    return g_str
+                if path == '/pricing' and any(k in g_lower for k in ('pricing', 'price', 'plan', 'rate', 'fee')):
+                    return g_str
+                if path == '/contact' and any(k in g_lower for k in ('contact', 'reach', 'find us')):
+                    return g_str
+                if path == '/appointment' and any(k in g_lower for k in ('appointment', 'booking', 'reserve')):
+                    return g_str
         return ' '.join(part.capitalize() for part in re.split(r'[-_]+', segment))
 
     def _build_site_layout(self, artifact: WebsiteGenerationArtifact, valid_routes: List[str]) -> str:
@@ -754,7 +820,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
         location = req.location or (req.branding or {}).get('location', '')
         nav_items = ', '.join(
             "{{ href: '{path}', label: '{label}' }}".format(
-                path=path, label=self._route_label(path))
+                path=path, label=self._route_label(path, artifact))
             for path in valid_routes
         )
         footer_location = " &middot; " + location if location else ""
@@ -1499,7 +1565,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
         capabilities = set(
             getattr(getattr(artifact, 'requirements', None),
                     'capabilities', None) or [])
-        return capabilities & {'products', 'leads'}
+        return capabilities & {'products', 'leads', 'bookings', 'appointments'}
 
     @staticmethod
     def _hero_subtitle(text: str, budget: int = 200) -> str:
@@ -1533,7 +1599,8 @@ class CodeGenerationEngine(BaseGenerationEngine):
         on all 5 sites, ignoring the briefs' real CTAs (``Reserve a table``,
         ``Shop collection`` …). The brief CTA is carried in branding. Bounded.
         """
-        branding = getattr(getattr(artifact, 'requirements', None), 'branding', None) or {}
+        req = getattr(artifact, 'requirements', None)
+        branding = getattr(req, 'branding', None) or {}
         brief_cta = str(branding.get('cta') or '').strip()
         if brief_cta:
             return brief_cta[:40]
@@ -1546,6 +1613,18 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 return 'Book a call'
             if 'develop' in first_service or 'build' in first_service:
                 return 'Start project'
+        feature_signals = ' '.join(
+            [str(x) for x in (getattr(req, 'features', None) or [])]
+            + [str(x) for x in (getattr(req, 'capabilities', None) or [])]
+        ).lower()
+        # Lead capture cannot confirm a booking. Negated booking wording in
+        # an enquiry brief must not become a scheduling CTA.
+        if 'leads' in (getattr(req, 'capabilities', None) or []):
+            return 'Send an enquiry'
+        if any(k in feature_signals for k in ('appointment', 'booking', 'schedule', 'reservation')):
+            return 'Book an Appointment'
+        if any(k in feature_signals for k in ('shop', 'ecommerce', 'catalog', 'store', 'cart')):
+            return 'Explore Collection'
         return 'Get started'
 
     @staticmethod
@@ -1593,7 +1672,8 @@ class CodeGenerationEngine(BaseGenerationEngine):
         raw = (getattr(req, 'business_category', '')
                or branding.get('business_category')
                or getattr(req, 'domain', '') or '')
-        label = str(raw).strip()
+        from .content_engine import ContentEngine
+        label = ContentEngine._customer_text(raw).strip()
         if not label:
             return ''
         # Category phrases like "restaurant business" reduce to the
@@ -1603,7 +1683,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 'business', 'service', 'services', 'company', 'website'):
             words = words[:-1]
         label = ' '.join(words).strip(' -–—:')
-        return label[:40]
+        return label if len(label)<=80 else label[:80].rsplit(' ',1)[0]
 
     @staticmethod
     def _section_image(stock_images: Dict[str, Dict[str, str]],
@@ -1743,6 +1823,111 @@ class CodeGenerationEngine(BaseGenerationEngine):
             'organism_name': metadata.get('source_identifier') if metadata.get('organism') else None,
         }
 
+    # -- Phase 50A: canonical identity + editor property helpers ----------
+
+    @staticmethod
+    def _nexora_id_attr(nexora_id: Optional[str]) -> str:
+        """Return the data-nexora-id JSX attribute string, or '' if absent."""
+        if not nexora_id:
+            return ''
+        return ' data-nexora-id="%s"' % str(nexora_id)
+
+    @staticmethod
+    def _resolve_editor_overrides(
+        editor_props: Optional[Dict[str, Any]],
+        theme_tokens: Dict[str, Any],
+        palette: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Resolve validated editor_props into CSS style entries.
+
+        Returns a dict of CSS property → value strings suitable for merging
+        into an inline style object.  Returns empty dict when editor_props
+        is None/empty (preserving pre-Phase-50A behavior exactly).
+        """
+        if not editor_props:
+            return {}
+        styles: Dict[str, str] = {}
+
+        layout = editor_props.get('layout') or {}
+        if 'padding' in layout:
+            val = resolve_spacing_token(layout['padding'], theme_tokens)
+            if val:
+                styles['padding'] = val
+        if 'gap' in layout:
+            val = resolve_spacing_token(layout['gap'], theme_tokens)
+            if val:
+                styles['gap'] = val
+        if 'align' in layout:
+            mapping = {'start': 'flex-start', 'center': 'center', 'end': 'flex-end'}
+            styles['alignItems'] = mapping.get(layout['align'], 'center')
+        if 'max_width' in layout:
+            mapping = {'narrow': '720px', 'standard': '1080px',
+                       'wide': '1280px', 'full': '100%'}
+            styles['maxWidth'] = mapping.get(layout['max_width'], '1080px')
+
+        appearance = editor_props.get('appearance') or {}
+        if 'background' in appearance:
+            val = resolve_color_ref(appearance['background'], palette)
+            if val:
+                styles['backgroundColor'] = val
+        if 'foreground' in appearance:
+            val = resolve_color_ref(appearance['foreground'], palette)
+            if val:
+                styles['color'] = val
+        if 'border_radius' in appearance:
+            val = resolve_radius_token(appearance['border_radius'], theme_tokens)
+            if val:
+                styles['borderRadius'] = val
+        if 'shadow' in appearance:
+            val = resolve_shadow_token(appearance['shadow'], theme_tokens)
+            if val:
+                styles['boxShadow'] = val
+
+        return styles
+
+    @staticmethod
+    def _style_dict_to_jsx(overrides: Dict[str, str]) -> str:
+        """Convert a CSS property→value dict into a JSX style prop string.
+
+        Returns '' when empty, or ' style={{ prop: value, ... }}' otherwise.
+        """
+        if not overrides:
+            return ''
+        parts = ["%s: '%s'" % (k, v) for k, v in overrides.items()]
+        return ' style={{ %s }}' % ', '.join(parts)
+
+    @staticmethod
+    def _lookup_section_nexora_id(
+        artifact: WebsiteGenerationArtifact,
+        section: str,
+        section_index: int,
+        page_path: str = '/',
+        logical_name: str = '',
+    ) -> Optional[str]:
+        """Find the nexora_id for a section.
+        
+        Prioritizes exact matching on Phase 50A logical_name (instance identity).
+        Falls back to semantic matching for legacy nodes.
+        """
+        section_lower = str(section or '').lower()
+        for node in getattr(artifact.component_tree, 'nodes', None) or []:
+            if not isinstance(node, dict):
+                continue
+            if not node.get('nexora_id'):
+                continue
+            metadata = node.get('metadata') or {}
+            
+            # Phase 50A Repair: Exact logical instance match
+            if logical_name and metadata.get('logical_name') == logical_name:
+                return node['nexora_id']
+                
+            # Legacy fallback
+            sem = str(metadata.get('semantic') or '').lower()
+            cid = str(node.get('component_id') or '').lower()
+            if section_lower in sem or section_lower in cid:
+                return node['nexora_id']
+        return None
+
     def _build_pattern_section(self, section: str, component_name: str,
                                artifact: WebsiteGenerationArtifact,
                                page_sections: Optional[List[Dict[str, Any]]],
@@ -1818,7 +2003,8 @@ class CodeGenerationEngine(BaseGenerationEngine):
 
     def _featuregrid_organism(self, component_name, heading, subtitle,
                               items, paragraphs, aria_label,
-                              effect='', effect_import=''):
+                              effect='', effect_import='',
+                              nexora_id=None):
         """Phase 47.25 (ADR-0077): native FeatureGrid organism composition —
         declared data array + prop-driven render of the REAL component.
 
@@ -1839,8 +2025,9 @@ class CodeGenerationEngine(BaseGenerationEngine):
             lines.append('    },')
         lines.append('  ]')
         lines.append('  return (')
-        lines.append('    <FeatureGrid data-nexora-source="native/FeatureGrid" '
-                     'aria-label=%s' % self._jsx_text_literal(aria_label))
+        id_attr = self._nexora_id_attr(nexora_id)
+        lines.append('    <FeatureGrid data-nexora-source="native/FeatureGrid"%s '
+                     'aria-label=%s' % (id_attr, self._jsx_text_literal(aria_label)))
         lines.append('      title=%s' % self._jsx_text_literal(heading or 'Our Work'))
         if subtitle:
             lines.append('      subtitle=%s' % self._jsx_text_literal(subtitle))
@@ -1869,6 +2056,10 @@ class CodeGenerationEngine(BaseGenerationEngine):
             services = [s for s in services if s]
             paragraphs = [str(i.get('body') or i.get('description') or '').strip()
                           for i in structured_items[:6]]
+            # Both renderers expect the section introduction at index zero,
+            # followed by one description per service. Do not shift the first
+            # service's body onto the introduction or the next service.
+            paragraphs = [str(body or '').strip()] + paragraphs
         else:
             req = artifact.requirements
             branding = req.branding or {}
@@ -2053,84 +2244,31 @@ class CodeGenerationEngine(BaseGenerationEngine):
     def _pattern_testimonial(self, component_name, artifact, heading, body,
                              wrapper, stock_images, valid_routes, section_index,
                              page_sections, available_effects=(), page_path=''):
-        if not body:
-            body = 'Trusted by clients who value considered work.'
-        req = artifact.requirements
-        attribution = (req.business_name
-                       or (req.branding or {}).get('business_name') or '')
-
-        # Phase 47.25 (ADR-0077): the native Testimonial organism composes
-        # directly with props when it matched this section.
-        if wrapper and wrapper.get('is_native') and wrapper.get('main') == 'Testimonial':
-            lines = []
-            lines.append('function %s() {' % component_name)
-            lines.append('  return (')
-            lines.append('    <section aria-label="testimonial section" style={{ '
-                         "padding: 'var(--spacing-xl, 4rem) var(--spacing-md, 1rem)', "
-                         "background: 'var(--color-background, #f8fafc)' }}>")
-            lines.append('      <div style={{ maxWidth: 640, margin: \'0 auto\' }}>')
-            data_attr = ' data-nexora-source="native/Testimonial"'
-            lines.append('        <Testimonial%s quote=%s author=%s%s />' % (
-                data_attr,
-                self._jsx_text_literal(body),
-                self._jsx_text_literal(attribution or 'Client'),
-                (' role=%s' % self._jsx_text_literal(heading))
-                if heading else ''))
-            lines.append('      </div>')
-            lines.append('    </section>')
-            lines.append('  )')
-            lines.append('}')
-            code = '\n'.join(lines) + '\n'
-            # Quote/Star icons fall away â€” the organism carries the visual.
-            return code, []
-
-        lines = []
-        vd = self._visual_direction(artifact)
-        lines.append('function %s() {' % component_name)
-        lines.append('  return (')
-        lines.append('    <section aria-label="testimonial section" style={{ '
-                     "padding: 'var(--spacing-xl, 4rem) var(--spacing-md, 1rem)', "
-                     "background: 'var(--color-background, #f8fafc)' }}>")
-        lines.append("      <div style={{ maxWidth: %d, margin: '0 auto', "
-                     "textAlign: 'center' }}>"
-                     % self._section_max_width(vd, 820))
-        lines.append('        <Quote size={28} aria-hidden="true" style={{ color: '
-                     "'var(--color-primary, #3f5c76)', margin: "
-                     "'0 auto var(--spacing-md, 1rem)' }} />")
-        if heading:
-            lines.append('        <h2 style={{ fontFamily: '
-                         "'var(--font-heading, Inter, sans-serif)', fontSize: "
-                         "'var(--h2, 1.875rem)', fontWeight: 600, color: "
-                         "'var(--color-text, #0f172a)', marginBottom: "
-                         "'var(--spacing-md, 1rem)' }}>")
-            lines.append('          ' + self._jsx_text_literal(heading))
-            lines.append('        </h2>')
-        lines.append('        <blockquote style={{ fontSize: '
-                     "'1.125rem', lineHeight: 1.7, color: "
-                     "'var(--color-text, #0f172a)', fontStyle: 'italic' }}>")
-        lines.append('          ' + self._jsx_text_literal(body))
-        lines.append('        </blockquote>')
-        if attribution:
-            lines.append('        <p style={{ marginTop: '
-                         "'var(--spacing-md, 1rem)', fontSize: "
-                         "'0.875rem', letterSpacing: '0.04em', color: "
-                         "'var(--color-secondary, #475569)' }}>")
-            lines.append('          ' + self._jsx_text_literal(attribution))
-            lines.append('        </p>')
-        lines.append('        <div style={{ display: \'flex\', gap: '
-                     "'var(--spacing-xs, 0.25rem)', justifyContent: 'center', "
-                     "marginTop: 'var(--spacing-sm, 0.5rem)' }}>")
-        for star in range(5):
-            lines.append('          <Star size={16} aria-hidden="true" style={{ '
-                         "fill: 'var(--color-primary, #3f5c76)', color: "
-                         "'var(--color-primary, #3f5c76)' }} />")
-        lines.append('        </div>')
-        lines.append('      </div>')
-        lines.append('    </section>')
-        lines.append('  )')
-        lines.append('}')
-        code = '\n'.join(lines) + '\n'
-        return code, ["import { Quote, Star } from 'lucide-react'"]
+        # Render actual structured entries, not the disclosure as one quote.
+        # No entries/ratings/authors are invented when content is missing.
+        items = self._section_items(page_sections, section_index, 'Testimonial')
+        reviews = [item for item in items[:6] if item.get('body')]
+        if reviews:
+            req = artifact.requirements
+            brief = (str(req.raw_input or '') + ' ' + ' '.join(map(str, req.features or []))).lower()
+            synthetic = any(word in brief for word in ('synthetic', 'demonstration', 'fictional'))
+            lines = ['function %s() {' % component_name, '  return (',
+                     '    <section aria-label="patient reviews" style={{ padding: \'var(--spacing-xl, 4rem) var(--spacing-md, 1rem)\' }}>']
+            if heading:
+                lines.append('      <h2>%s</h2>' % self._jsx_text_literal(heading))
+            if synthetic:
+                lines.append('      <p>Demonstration content: synthetic reviews, not real patient experiences.</p>')
+            for item in reviews:
+                label = 'Demonstration review' if synthetic else str(item.get('badge') or '')
+                lines.append('      <Testimonial quote=%s author=%s role=%s />' % (
+                    self._jsx_text_literal(str(item['body'])),
+                    self._jsx_text_literal(str(item.get('title') or '')),
+                    self._jsx_text_literal(label)))
+            lines.extend(['    </section>', '  )', '}'])
+            return '\n'.join(lines) + '\n', ["import Testimonial from '../components/Testimonial.jsx'"]
+        # Section prose is not an attributed review. Missing structured
+        # entries remain missing, so the requirement gate can reject them.
+        return 'function %s() { return null; }\n' % component_name, []
 
     def _pattern_contactcta(self, component_name, artifact, heading, body,
                             wrapper, stock_images, valid_routes, section_index,
@@ -2265,23 +2403,36 @@ class CodeGenerationEngine(BaseGenerationEngine):
         section named ContactForm without the leads capability is
         truthfully skipped (Gallery precedent), never silently rendered.
         """
-        if 'leads' not in self._client_api_capabilities(artifact):
+        if not ({'leads', 'bookings', 'appointments', 'contacts'} & set(self._client_api_capabilities(artifact))):
             return None
+        has_client_api = 'leads' in self._client_api_capabilities(artifact)
         lines = []
         lines.append('function %s() {' % component_name)
-        lines.append('  const submitLead = clientApi.createLead;')
+        if has_client_api:
+            lines.append('  const submitLead = clientApi.createLead;')
         lines.append('  return (')
         lines.append('    <ContactForm data-nexora-source="native/ContactForm"')
+        # This binding creates a lead; it has no appointment scheduler.
         if heading:
             lines.append('      title=%s' % self._jsx_text_literal(heading))
-        lines.append('      onSubmitLead={submitLead} />')
+        lines.append('      subtitle="Send an enquiry for review. This does not book or confirm an appointment."')
+        lines.append('      submitLabel="Send enquiry"')
+        req = getattr(artifact, 'requirements', None)
+        consent_requested = 'consent' in (str(getattr(req, 'raw_input', '') or '') + ' ' +
+                                       ' '.join(map(str, getattr(req, 'features', []) or []))).lower()
+        if consent_requested:
+            lines.append('      requireConsent={true}')
+        if has_client_api:
+            lines.append('      onSubmitLead={submitLead} />')
+        else:
+            lines.append('    />')
         lines.append('  )')
         lines.append('}')
         code = '\n'.join(lines) + '\n'
-        return code, [
-            "import ContactForm from '../components/ContactForm.jsx'",
-            "import { clientApi } from '../lib/clientApi.js'",
-        ]
+        imports = ["import ContactForm from '../components/ContactForm.jsx'"]
+        if has_client_api:
+            imports.append("import { clientApi } from '../lib/clientApi.js'")
+        return code, imports
 
     # ------------------------------------------------------------------
     # Phase 47.26 (ADR-0078) builders: deterministic secondary hero
@@ -2291,15 +2442,34 @@ class CodeGenerationEngine(BaseGenerationEngine):
 
     def _build_secondary_hero(self, section, component_name, page_sections,
                               section_index, hero_display, valid_routes,
-                              runtime, artifact=None):
+                              runtime, artifact=None, page_path: str = ''):
         """Deterministic secondary-page hero composing the native Hero
         organism (guaranteed scaffold file; assembler-owned fixed import —
         the SiteLayout precedent). Returns (code, imports, mode)."""
         heading, body = self._section_copy(page_sections, section_index, section)
-        if not heading:
-            heading = str(section)
+        if not heading or heading.strip().lower() in ('hero', 'hero section', 'h1', 'h2', 'home'):
+            route_path = page_path or (
+                valid_routes[section_index]
+                if (valid_routes and section_index < len(valid_routes))
+                else ''
+            )
+            heading = self._route_label(route_path, artifact) if route_path else ''
+            if not heading or heading.lower() in ('hero', 'hero section', 'home'):
+                heading = 'Overview'
         if not body:
-            body = ''
+            req = getattr(artifact, 'requirements', None) if artifact else None
+            b_name = (getattr(req, 'business_name', '') or 'our practice') if req else 'our practice'
+            h_low = heading.lower()
+            if 'service' in h_low or 'treatment' in h_low:
+                body = f'Comprehensive, patient-centered care and treatments provided by {b_name}.'
+            elif any(k in h_low for k in ('doctor', 'dentist', 'specialist', 'team', 'staff')):
+                body = f'Meet our experienced, board-certified clinicians and care team at {b_name}.'
+            elif 'price' in h_low or 'plan' in h_low:
+                body = f'Transparent, accessible pricing and treatment packages designed for you.'
+            elif 'contact' in h_low or 'appointment' in h_low or 'book' in h_low:
+                body = f'Connect with {b_name} today to schedule your consultation or visit.'
+            else:
+                body = f'Dedicated to delivering excellence and personalized care at {b_name}.'
 
         native_hero_available = True
         try:
@@ -2402,12 +2572,21 @@ class CodeGenerationEngine(BaseGenerationEngine):
         Returns (code, imports, mode) like _build_secondary_hero."""
         # Home page is always index 0, section 0
         heading, body = self._section_copy(page_sections, 0, 'Hero')
-        if not heading:
+        if not heading or heading.strip().lower() in ('hero', 'hero section', 'h1', 'h2'):
             req = artifact.requirements
             business = (req.business_name
                         or (req.branding or {}).get('business_name')
                         or req.domain or 'Welcome')
-            heading = business
+            seo_title = ''
+            try:
+                home_seo = ((artifact.content or {}).get('pages') or {}).get('/', {}).get('seo') or {}
+                seo_title = str(home_seo.get('title') or '').strip()
+            except Exception:
+                seo_title = ''
+            if seo_title and seo_title.lower() not in ('hero', 'hero section', 'home'):
+                heading = seo_title
+            else:
+                heading = business
         if not body:
             body = ''
 
@@ -2629,6 +2808,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
                         if f.strip()][:6]
             if title:
                 plans.append({'title': title[:40], 'price': price[:24],
+                              'period': str(item.get('period') or '').strip()[:40],
                               'features': features})
         if not plans:
             plans = self._parse_plan_blocks(body)
@@ -2644,6 +2824,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
                 lines.append('    {')
                 lines.append('      title: %s,' % self._js_string_literal(plan['title']))
                 lines.append('      price: %s,' % self._js_string_literal(plan['price'] or 'Custom'))
+                lines.append('      period: %s,' % self._js_string_literal(plan.get('period') or ''))
                 lines.append('      isPopular: %s,' % ('true' if idx == 1 and len(plans) > 1 else 'false'))
                 lines.append('      features: [')
                 for feat in plan['features']:
@@ -2675,6 +2856,8 @@ class CodeGenerationEngine(BaseGenerationEngine):
             lines.append('              data-nexora-source="native/PricingCard"')
             lines.append('              title={plan.title}')
             lines.append('              price={plan.price}')
+            # A pricing item does not imply a recurring subscription.
+            lines.append('              period={plan.period}')
             lines.append('              isPopular={plan.isPopular}')
             lines.append('              features={plan.features}')
             lines.append('              cta={{ label: \'Choose plan\', href: '
@@ -2751,6 +2934,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
         lines.append('  return (')
         lines.append('    <FAQ data-nexora-source="native/FAQ"')
         lines.append('      title=%s' % self._jsx_text_literal(heading or 'Frequently Asked Questions'))
+        lines.append('      subtitle=%s' % self._jsx_text_literal(body or ''))
         lines.append('      items={faqs} />')
         lines.append('  )')
         lines.append('}')
@@ -2783,6 +2967,9 @@ class CodeGenerationEngine(BaseGenerationEngine):
             for item in items[:6]:
                 title = str(item.get('title') or item.get('question') or '').strip()
                 text = str(item.get('body') or item.get('answer') or '').strip()
+                badge = str(item.get('badge') or '').strip()
+                if badge and any(word in badge.lower() for word in ('synthetic','fictional','demonstration')):
+                    text = badge + ' — ' + text
                 if title or text:
                     blocks.append((title, text))
         if not blocks and body:
@@ -3664,10 +3851,22 @@ class CodeGenerationEngine(BaseGenerationEngine):
     @staticmethod
     def _build_page_module(page_name: str, modules: list, section_names: list,
                            extra_imports: list = None, extra_tags: list = None,
-                           seo_title: str = None) -> str:
-        rendered_sections = '\n'.join(
-            f'      <{section_name} />' for section_name in section_names
-        )
+                           seo_title: str = None,
+                           section_ids: Optional[Dict[str, str]] = None,
+                           section_styles: Optional[Dict[str, str]] = None) -> str:
+        # Phase 50A: emit data-nexora-id and style overrides on section wrappers.
+        _ids = section_ids or {}
+        _styles = section_styles or {}
+        section_lines = []
+        for sn in section_names:
+            nid = _ids.get(sn)
+            style_prop = _styles.get(sn) or ''
+            if nid:
+                section_lines.append(
+                    '      <section data-nexora-id="%s"%s><%s /></section>' % (nid, style_prop, sn))
+            else:
+                section_lines.append('      <%s />' % sn)
+        rendered_sections = '\n'.join(section_lines)
         extra_tags_block = '\n'.join(f'      {tag}' for tag in (extra_tags or []))
         body_sections = '\n'.join(
             block for block in (extra_tags_block, rendered_sections) if block
@@ -3766,7 +3965,7 @@ class CodeGenerationEngine(BaseGenerationEngine):
         pages = [
             data.get('path', '/')
             for data in component_hierarchy.values()
-            if data.get('type') == 'page'
+            if isinstance(data, dict) and data.get('type') == 'page'
         ]
         pages = list(dict.fromkeys(pages or ['/']))
         imports = ["import SiteLayout from './components/SiteLayout.jsx'"]
@@ -3782,6 +3981,230 @@ class CodeGenerationEngine(BaseGenerationEngine):
         cart_wrap = 'products' in self._client_api_capabilities(artifact) if artifact else False
         if cart_wrap:
             imports.append("import { CartProvider } from './lib/cart.js'")
+            
+        # Phase 50B: Preview-only instrumentation for Visual Editor selection
+        preview_provider = (
+            "const PreviewProvider = ({ children }) => {\n"
+            "  React.useEffect(() => {\n"
+            "    if (!import.meta.env.DEV || window.parent === window) return\n"
+            "    \n"
+            "    const style = document.createElement('style')\n"
+            "    style.id = 'nexora-preview-styles'\n"
+            "    style.innerHTML = `\n"
+            "      [data-nexora-editor-selected=\"true\"] {\n"
+            "        outline: 2px solid transparent !important;\n"
+            "      }\n"
+            "      [data-nexora-editor-hovered=\"true\"]:not([data-nexora-editor-selected=\"true\"]) {\n"
+            "        outline: 2px solid #93c5fd !important;\n"
+            "        outline-offset: -2px !important;\n"
+            "      }\n"
+            "      #nx-editor-overlay-root {\n"
+            "        position: absolute;\n"
+            "        pointer-events: none;\n"
+            "        z-index: 9999;\n"
+            "        display: none;\n"
+            "      }\n"
+            "      #nx-editor-outline {\n"
+            "        position: absolute;\n"
+            "        top: 0; left: 0; right: 0; bottom: 0;\n"
+            "        outline: 2px solid #3b82f6;\n"
+            "        pointer-events: none;\n"
+            "      }\n"
+            "      .nx-resize-handle {\n"
+            "        position: absolute;\n"
+            "        top: 50%;\n"
+            "        transform: translateY(-50%);\n"
+            "        width: 12px;\n"
+            "        height: 24px;\n"
+            "        background: white;\n"
+            "        border: 2px solid #3b82f6;\n"
+            "        border-radius: 4px;\n"
+            "        cursor: col-resize;\n"
+            "        pointer-events: auto;\n"
+            "      }\n"
+            "      .nx-resize-handle.left { left: -6px; }\n"
+            "      .nx-resize-handle.right { right: -6px; }\n"
+            "    `\n"
+            "    document.head.appendChild(style)\n"
+            "    \n"
+            "    const overlayRoot = document.createElement('div')\n"
+            "    overlayRoot.id = 'nx-editor-overlay-root'\n"
+            "    const outline = document.createElement('div')\n"
+            "    outline.id = 'nx-editor-outline'\n"
+            "    const leftHandle = document.createElement('div')\n"
+            "    leftHandle.className = 'nx-resize-handle left'\n"
+            "    const rightHandle = document.createElement('div')\n"
+            "    rightHandle.className = 'nx-resize-handle right'\n"
+            "    overlayRoot.appendChild(outline)\n"
+            "    overlayRoot.appendChild(leftHandle)\n"
+            "    overlayRoot.appendChild(rightHandle)\n"
+            "    document.body.appendChild(overlayRoot)\n"
+            "    \n"
+            "    let currentSelectedId = null\n"
+            "    let currentSelectedElement = null\n"
+            "    \n"
+            "    const updateOverlay = () => {\n"
+            "      if (!currentSelectedElement) {\n"
+            "        overlayRoot.style.display = 'none'\n"
+            "        return\n"
+            "      }\n"
+            "      const rect = currentSelectedElement.getBoundingClientRect()\n"
+            "      overlayRoot.style.display = 'block'\n"
+            "      overlayRoot.style.top = (rect.top + window.scrollY) + 'px'\n"
+            "      overlayRoot.style.left = (rect.left + window.scrollX) + 'px'\n"
+            "      overlayRoot.style.width = rect.width + 'px'\n"
+            "      overlayRoot.style.height = rect.height + 'px'\n"
+            "    }\n"
+            "    \n"
+            "    const resizeObserver = new ResizeObserver(() => updateOverlay())\n"
+            "    window.addEventListener('resize', updateOverlay)\n"
+            "    window.addEventListener('scroll', updateOverlay)\n"
+            "    \n"
+            "    let isDragging = false\n"
+            "    let startX = 0\n"
+            "    let startWidth = 0\n"
+            "    let dragHandle = null\n"
+            "    \n"
+            "    const handlePointerDown = (e) => {\n"
+            "      if (e.target === leftHandle) dragHandle = 'left'\n"
+            "      else if (e.target === rightHandle) dragHandle = 'right'\n"
+            "      else return\n"
+            "      isDragging = true\n"
+            "      startX = e.clientX\n"
+            "      startWidth = overlayRoot.offsetWidth\n"
+            "      e.preventDefault()\n"
+            "      e.stopPropagation()\n"
+            "    }\n"
+            "    \n"
+            "    const handlePointerMoveDrag = (e) => {\n"
+            "      if (!isDragging) return\n"
+            "      const deltaX = e.clientX - startX\n"
+            "      const startLeft = currentSelectedElement.getBoundingClientRect().left + window.scrollX\n"
+            "      let newWidth = startWidth\n"
+            "      if (dragHandle === 'right') {\n"
+            "        newWidth = startWidth + deltaX * 2\n"
+            "      } else if (dragHandle === 'left') {\n"
+            "        newWidth = startWidth - deltaX * 2\n"
+            "      }\n"
+            "      overlayRoot.style.width = Math.max(300, newWidth) + 'px'\n"
+            "      const center = startLeft + startWidth / 2\n"
+            "      overlayRoot.style.left = (center - Math.max(300, newWidth) / 2) + 'px'\n"
+            "      e.preventDefault()\n"
+            "      e.stopPropagation()\n"
+            "    }\n"
+            "    \n"
+            "    const handlePointerUp = (e) => {\n"
+            "      if (!isDragging) return\n"
+            "      const deltaX = e.clientX - startX\n"
+            "      let newWidth = startWidth\n"
+            "      if (dragHandle === 'right') newWidth = startWidth + deltaX * 2\n"
+            "      else if (dragHandle === 'left') newWidth = startWidth - deltaX * 2\n"
+            "      isDragging = false\n"
+            "      dragHandle = null\n"
+            "      updateOverlay()\n"
+            "      if (Math.abs(deltaX) > 10) {\n"
+            "        window.parent.postMessage({\n"
+            "          type: 'ELEMENT_RESIZED',\n"
+            "          instanceId: currentSelectedId,\n"
+            "          width: Math.max(300, newWidth),\n"
+            "          containerWidth: currentSelectedElement.parentElement ? currentSelectedElement.parentElement.getBoundingClientRect().width : window.innerWidth\n"
+            "        }, '*')\n"
+            "      }\n"
+            "      e.preventDefault()\n"
+            "      e.stopPropagation()\n"
+            "    }\n"
+            "    \n"
+            "    document.addEventListener('pointerdown', handlePointerDown, { capture: true })\n"
+            "    document.addEventListener('pointermove', handlePointerMoveDrag, { capture: true })\n"
+            "    document.addEventListener('pointerup', handlePointerUp, { capture: true })\n"
+            "    \n"
+            "    const handleMessage = (e) => {\n"
+            "      if (e.source !== window.parent) return\n"
+            "      const data = e.data\n"
+            "      if (!data || typeof data !== 'object') return\n"
+            "      if (data.type === 'SET_SELECTION') {\n"
+            "        if (data.instanceId !== null && (typeof data.instanceId !== 'string' || !/^(nx-|inst_)[A-Za-z0-9_-]+$/.test(data.instanceId))) return\n"
+            "        document.querySelectorAll('[data-nexora-editor-selected]').forEach(el => {\n"
+            "          el.removeAttribute('data-nexora-editor-selected')\n"
+            "        })\n"
+            "        if (currentSelectedElement) resizeObserver.unobserve(currentSelectedElement)\n"
+            "        currentSelectedId = data.instanceId\n"
+            "        currentSelectedElement = null\n"
+            "        if (data.instanceId) {\n"
+            "          const target = document.querySelector(`[data-nexora-id=\"${data.instanceId}\"]`)\n"
+            "          if (target) {\n"
+            "            target.setAttribute('data-nexora-editor-selected', 'true')\n"
+            "            currentSelectedElement = target\n"
+            "            resizeObserver.observe(target)\n"
+            "          }\n"
+            "        }\n"
+            "        updateOverlay()\n"
+            "      }\n"
+            "    }\n"
+            "    window.addEventListener('message', handleMessage)\n"
+            "    \n"
+            "    const handleClick = (e) => {\n"
+            "      const target = e.target.closest('[data-nexora-id]')\n"
+            "      if (target) {\n"
+            "        e.preventDefault()\n"
+            "        e.stopPropagation()\n"
+            "        const instanceId = target.getAttribute('data-nexora-id')\n"
+            "        if (instanceId) {\n"
+            "          window.parent.postMessage({ type: 'ELEMENT_SELECTED', instanceId }, '*')\n"
+            "        }\n"
+            "      }\n"
+            "    }\n"
+            "    document.addEventListener('click', handleClick, { capture: true })\n"
+            "    \n"
+            "    let currentHovered = null\n"
+            "    const handleMouseOver = (e) => {\n"
+            "      const target = e.target.closest('[data-nexora-id]')\n"
+            "      const targetId = target ? target.getAttribute('data-nexora-id') : null\n"
+            "      if (targetId !== currentHovered) {\n"
+            "        if (currentHovered) {\n"
+            "          const oldTarget = document.querySelector(`[data-nexora-id=\"${currentHovered}\"]`)\n"
+            "          if (oldTarget) oldTarget.removeAttribute('data-nexora-editor-hovered')\n"
+            "        }\n"
+            "        currentHovered = targetId\n"
+            "        if (targetId) {\n"
+            "          target.setAttribute('data-nexora-editor-hovered', 'true')\n"
+            "        }\n"
+            "        window.parent.postMessage({ type: 'ELEMENT_HOVERED', instanceId: targetId }, '*')\n"
+            "      }\n"
+            "    }\n"
+            "    \n"
+            "    const handleMouseOut = (e) => {\n"
+            "      if (!e.relatedTarget) {\n"
+            "        if (currentHovered) {\n"
+            "          const oldTarget = document.querySelector(`[data-nexora-id=\"${currentHovered}\"]`)\n"
+            "          if (oldTarget) oldTarget.removeAttribute('data-nexora-editor-hovered')\n"
+            "          currentHovered = null\n"
+            "          window.parent.postMessage({ type: 'ELEMENT_HOVERED', instanceId: null }, '*')\n"
+            "        }\n"
+            "      }\n"
+            "    }\n"
+            "    document.addEventListener('mouseover', handleMouseOver, { capture: true })\n"
+            "    document.addEventListener('mouseout', handleMouseOut, { capture: true })\n"
+            "    \n"
+            "    return () => {\n"
+            "      document.removeEventListener('click', handleClick, { capture: true })\n"
+            "      document.removeEventListener('mouseover', handleMouseOver, { capture: true })\n"
+            "      document.removeEventListener('mouseout', handleMouseOut, { capture: true })\n"
+            "      document.removeEventListener('pointerdown', handlePointerDown, { capture: true })\n"
+            "      document.removeEventListener('pointermove', handlePointerMoveDrag, { capture: true })\n"
+            "      document.removeEventListener('pointerup', handlePointerUp, { capture: true })\n"
+            "      window.removeEventListener('resize', updateOverlay)\n"
+            "      window.removeEventListener('scroll', updateOverlay)\n"
+            "      window.removeEventListener('message', handleMessage)\n"
+            "      resizeObserver.disconnect()\n"
+            "      overlayRoot.remove()\n"
+            "      style.remove()\n"
+            "    }\n"
+            "  }, [])\n"
+            "  return children\n"
+            "}\n"
+        )
+        
         body = (
             "function App() {\n"
             + "  const Page = routes[window.location.pathname] || routes['/']\n"
@@ -3790,23 +4213,38 @@ class CodeGenerationEngine(BaseGenerationEngine):
             + "      <Page />\n"
             + "    </SiteLayout>\n"
             + "  )\n"
-            + "}\n\nexport default App\n"
+            + "}\n\n"
         )
+        
         if cart_wrap:
-            body = body.replace(
-                "export default App\n",
-                "export default function AppWithCart() {\n"
+            body += (
+                "function AppWithCart() {\n"
                 "  return (\n"
                 "    <CartProvider>\n"
                 "      <App />\n"
                 "    </CartProvider>\n"
                 "  )\n"
-                "}\n")
+                "}\n"
+            )
+            base_app = "AppWithCart"
+        else:
+            base_app = "App"
+            
+        body += (
+            "export default function AppWrapper() {\n"
+            "  return import.meta.env.DEV ? (\n"
+            "    <PreviewProvider>\n"
+            "      <" + base_app + " />\n"
+            "    </PreviewProvider>\n"
+            "  ) : <" + base_app + " />\n"
+            "}\n"
+        )
+        
         return (
             "import React from 'react'\n"
             + "\n".join(imports)
             + "\n\nconst routes = {\n"
             + "\n".join(routes)
-            + "\n}\n\n" + body
+            + "\n}\n\n" + preview_provider + "\n" + body
         )
 

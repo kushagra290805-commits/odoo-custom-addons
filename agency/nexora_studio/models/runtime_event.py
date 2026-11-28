@@ -9,6 +9,8 @@ class RuntimeEvent(models.Model):
     generation_job_id = fields.Many2one('nexora.generation_job', string='Generation Job', ondelete='cascade', index=True)
     builder_session_id = fields.Many2one('nexora.builder_session', string='Builder Session', required=False, ondelete='cascade', index=True)
     runtime_id = fields.Many2one('nexora.runtime', string='Runtime', required=False, ondelete='set null')
+    project_id = fields.Many2one('nexora.project', string='Project', ondelete='cascade', index=True)
+    client_environment_id = fields.Many2one('nexora.client_environment', string='Client Environment', ondelete='cascade', index=True)
     runtime_type = fields.Char(string='Runtime Type', required=True)
     event_type = fields.Selection([
           ('builder.planning.started', 'Builder Planning Started'),
@@ -169,6 +171,12 @@ class RuntimeEvent(models.Model):
         ('session.error', 'Session Error'),
         ('session.created', 'Session Created'),
         ('session.destroyed', 'Session Destroyed'),
+        ('environment.provisioning.started', 'Environment Provisioning Started'),
+        ('environment.provisioning.completed', 'Environment Provisioning Completed'),
+        ('environment.provisioning.failed', 'Environment Provisioning Failed'),
+        ('environment.module.completed', 'Environment Module Completed'),
+        ('environment.module.failed', 'Environment Module Failed'),
+        ('environment.lead_configuration.changed', 'Lead Configuration Changed'),
         ('mcp.started', 'Mcp Started'),
         ('mcp.ready', 'Mcp Ready'),
         ('mcp.stopped', 'Mcp Stopped'),

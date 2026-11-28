@@ -9,7 +9,8 @@ class AIAPI(http.Controller):
     def _check_auth(self):
         if not request.env.user or request.env.user._is_public():
             return False
-        if not request.env.user.has_group('agency.group_agency_admin') and not request.env.user.has_group('base.group_system'):
+        if not (request.env.user.has_group('nexora_studio.group_nexora_admin') or
+                request.env.user.has_group('nexora_studio.group_nexora_super_admin')):
             return False
         return True
 

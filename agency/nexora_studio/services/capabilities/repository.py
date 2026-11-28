@@ -54,7 +54,8 @@ class CapabilityRepository:
         if self.env:
             # Query Phase 22 canonical plugin registry
             records = self.env['nexora.capability_registry'].sudo().search(
-                [('capability_code', '=', namespace)],
+                [('capability_code', '=', namespace), ('enabled', '=', True),
+                 ('implementation_model', '!=', 'nexora.provider.placeholder')],
                 order='priority desc, version desc'
             )
             manifests = []
@@ -77,7 +78,7 @@ class CapabilityRepository:
                 metadata['category'] = r.category
                 
                 manifest = CapabilityManifest(
-                    namespace=r.capability_id,
+                    namespace=r.capability_code,
                     display_name=r.display_name,
                     target_type=target_type,
                     version=r.version,
@@ -145,7 +146,8 @@ class CapabilityRepository:
     def get_all_manifests(self) -> List[CapabilityManifest]:
         if not self.env:
             return []
-        records = self.env['nexora.capability_registry'].sudo().search([])
+        records = self.env['nexora.capability_registry'].sudo().search([
+            ('enabled','=',True),('implementation_model','!=','nexora.provider.placeholder')])
         manifests = []
         for r in records:
             target_type = _derive_target_type(r)

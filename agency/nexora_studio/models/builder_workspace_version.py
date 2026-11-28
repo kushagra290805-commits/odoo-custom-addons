@@ -1,11 +1,11 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 from odoo import models, fields, api
 import uuid
 
 class BuilderWorkspaceVersion(models.Model):
     _name = 'nexora.builder.workspace.version'
     _description = 'Builder Workspace Version'
-    _order = 'create_date desc, version_number desc'
+    _order = 'create_date desc, version_number desc, id desc'
 
     name = fields.Char(string='Name', required=True)
     version_uuid = fields.Char(string='Version UUID', default=lambda self: str(uuid.uuid4()), readonly=True, required=True, copy=False)
@@ -33,18 +33,45 @@ class BuilderWorkspaceVersion(models.Model):
     assets_data = fields.Text(string='Assets Data (JSON)', default='{}')
     content_data = fields.Text(string='Content Data (JSON)', default='{}')
     layout_data = fields.Text(string='Layout Data (JSON)', default='{}')
+
+    @staticmethod
+    def _snapshot_digest(values):
+        """Existing serialized snapshot identity; not the full review identity."""
+        import hashlib
+        payload = '|'.join(str(values.get(key, '{}') or '{}') for key in (
+            'component_tree_data', 'theme_data', 'assets_data', 'layout_data', 'content_data'))
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+    def get_review_evidence(self):
+        """Read the review saved with THIS unchanged version; never inherit it."""
+        import json
+        self.ensure_one()
+        result = {'session_id': self.session_id.id, 'version_id': self.id,
+                  'snapshot_hash': self.snapshot_hash, 'snapshot_valid': False,
+                  'approval_status': self.approval_status, 'review_message': None}
+        values = {key: getattr(self, key) or '{}' for key in (
+            'component_tree_data', 'theme_data', 'assets_data', 'layout_data', 'content_data')}
+        try:
+            if any(not isinstance(json.loads(value), dict) for value in values.values()):
+                return result
+            if self.snapshot_hash != self._snapshot_digest(values):
+                return result
+            result['snapshot_valid'] = True
+            summary = self.change_summary
+            if not isinstance(summary, str) or len(summary) > 12000:
+                return result
+            review = json.loads(summary).get('review')
+            if isinstance(review, dict):
+                message = json.dumps({'review_result': review})
+                if len(message) <= 8000:
+                    result['review_message'] = message
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return result
     
     @api.model_create_multi
     def create(self, vals_list):
-        import hashlib
         for vals in vals_list:
             if not vals.get('snapshot_hash'):
-                components = vals.get('component_tree_data', '{}') or '{}'
-                theme = vals.get('theme_data', '{}') or '{}'
-                assets = vals.get('assets_data', '{}') or '{}'
-                content = vals.get('content_data', '{}') or '{}'
-                layout = vals.get('layout_data', '{}') or '{}'
-                
-                hash_source = f"{components}|{theme}|{assets}|{layout}|{content}"
-                vals['snapshot_hash'] = hashlib.sha256(hash_source.encode('utf-8')).hexdigest()
+                vals['snapshot_hash'] = self._snapshot_digest(vals)
         return super().create(vals_list)

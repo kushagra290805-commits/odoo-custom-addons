@@ -86,7 +86,7 @@ class BuilderConfiguration(models.Model):
     def write(self, vals):
         # Allow system/scripts to change status, but developers cannot change technical fields after creation
         # Since this is an internal model, we'll enforce immutability for most fields.
-        restricted_fields = ['name', 'environment', 'git_history_sync_limit']
+        restricted_fields = ['name', 'semantic_version', 'environment', 'git_history_sync_limit']
         for record in self:
             if record.status in ['locked', 'archived'] and any(f in vals for f in restricted_fields):
                 raise ValidationError(_('Builder Configuration is immutable after creation. Technical specifications cannot be modified.'))

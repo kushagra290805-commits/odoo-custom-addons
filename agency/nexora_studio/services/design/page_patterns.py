@@ -53,8 +53,13 @@ PAGE_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         'secondary_sections': ['Hero', 'Content'],
         'secondary_pages': {
             'services': ['Hero', 'ServicesGrid', 'Testimonial'],
+            'treatments': ['Hero', 'ServicesGrid', 'Testimonial'],
+            'doctors': ['Hero', 'Content', 'Testimonial'],
+            'dentists': ['Hero', 'Content', 'Testimonial'],
+            'pricing': ['Hero', 'Pricing', 'FAQ'],
             'about': ['Hero', 'About', 'Testimonial'],
             'contact': ['Hero', 'Content'],
+            'appointment': ['Hero', 'Content'],
         },
         'reason_stub': [
             'professional service domain classification',
@@ -208,7 +213,18 @@ def _route_purpose(path: str) -> str:
     segments = [s for s in str(path or '').strip('/').split('/') if s]
     if not segments:
         return ''
-    return segments[0].lower()
+    token = segments[0].lower()
+    synonyms = {
+        'treatments': 'services',
+        'dentists': 'doctors',
+        'team': 'doctors',
+        'staff': 'doctors',
+        'booking': 'appointment',
+        'plans': 'pricing',
+        'rates': 'pricing',
+        'fees': 'pricing',
+    }
+    return synonyms.get(token, token)
 
 
 def pattern_sections(pattern: Optional[Dict[str, Any]], is_home: bool,
@@ -229,4 +245,6 @@ def pattern_sections(pattern: Optional[Dict[str, Any]], is_home: bool,
     secondary_pages = pattern.get('secondary_pages') or {}
     if purpose and purpose in secondary_pages:
         return list(secondary_pages[purpose])
+    if purpose == 'pricing':
+        return ['Hero', 'Pricing', 'FAQ']
     return list(pattern.get('secondary_sections') or ['Hero', 'Content'])

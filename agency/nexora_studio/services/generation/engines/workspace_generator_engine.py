@@ -1,5 +1,6 @@
 import logging
 import json
+from pathlib import Path
 from typing import Any, Dict, List
 from odoo.addons.nexora_studio.services.generation.engines.base_engine import BaseGenerationEngine, EngineExecutionResult
 from odoo.addons.nexora_studio.services.generation.core.generation_context import WebsiteGenerationArtifact, Workspace
@@ -29,7 +30,14 @@ class WorkspaceGeneratorEngine(BaseGenerationEngine):
             
         ignore_rules = ['.git', 'node_modules', '__pycache__', '.nexora_ignore']
         def ignore_func(dir_name, files):
-            return [f for f in files if any(rule in f for rule in ignore_rules)]
+            relative = Path(dir_name).resolve().relative_to(Path(template_path).resolve())
+            ignored = []
+            for name in files:
+                path = (relative / name).as_posix()
+                owned = self._is_codegen_owned_path(artifact, path) or self._is_codegen_owned_path(artifact, path + '/')
+                if any(rule in name for rule in ignore_rules) or (owned and runtime.workspace.exists(path)):
+                    ignored.append(name)
+            return ignored
 
         materialized_provider_files = 0
         dependency_gaps: List[str] = []
@@ -65,7 +73,14 @@ class WorkspaceGeneratorEngine(BaseGenerationEngine):
                 "design": artifact.design,
                 "component_tree": dataclasses.asdict(artifact.component_tree) if hasattr(artifact.component_tree, '__dataclass_fields__') else artifact.component_tree,
                 "assets": dataclasses.asdict(artifact.assets) if hasattr(artifact.assets, '__dataclass_fields__') else artifact.assets,
-                "content": dataclasses.asdict(artifact.content) if hasattr(artifact.content, '__dataclass_fields__') else artifact.content
+                "content": dataclasses.asdict(artifact.content) if hasattr(artifact.content, '__dataclass_fields__') else artifact.content,
+                # Bounded subset re-used by MUTATION re-materialization
+                # (GenerationStateManager.hydrate_artifact_from_snapshot).
+                "generation_metadata": {
+                    k: artifact.generation_metadata.get(k)
+                    for k in ('page_pattern', 'visual_direction')
+                    if artifact.generation_metadata.get(k) is not None
+                },
             }
             runtime.workspace.write_file(metadata_path, json.dumps(workspace_payload, default=str))
             
@@ -92,6 +107,13 @@ class WorkspaceGeneratorEngine(BaseGenerationEngine):
     # Phase 47.9 (U8): provider output materialization
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_codegen_owned_path(artifact, path):
+        entries = tuple(((artifact.design or {}).get('file_ownership') or {}).get('code_generation_owned') or [])
+        if entries:
+            return any(path.startswith(entry[:-1]) if entry.endswith('/*') else path == entry for entry in entries)
+        return path in _DEFAULT_CODEGEN_OWNED_PATHS or path.startswith(_DEFAULT_CODEGEN_OWNED_PREFIXES)
+
     def _materialize_provider_output(self, artifact: WebsiteGenerationArtifact, runtime: 'GenerationRuntime'):
         """Write provider-owned scaffold files into the managed workspace and
         aggregate dependencies deterministically.
@@ -110,22 +132,6 @@ class WorkspaceGeneratorEngine(BaseGenerationEngine):
         if not isinstance(project_structure, dict) or not project_structure:
             return 0, []
 
-        ownership = design.get("file_ownership") or {}
-        codegen_owned = tuple(ownership.get("code_generation_owned") or []) or None
-        owned_paths = _DEFAULT_CODEGEN_OWNED_PATHS
-        owned_prefixes = _DEFAULT_CODEGEN_OWNED_PREFIXES
-
-        def is_codegen_owned(path: str) -> bool:
-            if codegen_owned:
-                for entry in codegen_owned:
-                    if entry.endswith('/*'):
-                        if path.startswith(entry[:-1]):
-                            return True
-                    elif path == entry:
-                        return True
-                return False
-            return path in owned_paths or path.startswith(owned_prefixes)
-
         # 1. Read the template dependency manifest before provider files land.
         template_pkg = {}
         try:
@@ -137,7 +143,7 @@ class WorkspaceGeneratorEngine(BaseGenerationEngine):
         files_written = 0
         provider_pkg = {}
         for path, content in sorted(project_structure.items()):
-            if is_codegen_owned(path):
+            if self._is_codegen_owned_path(artifact, path):
                 continue
             runtime.workspace.write_file(path, content)
             files_written += 1

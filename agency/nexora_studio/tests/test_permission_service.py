@@ -64,6 +64,19 @@ class TestPermissionServiceRoles(unittest.TestCase):
         user = _make_user(**{"nexora_studio.group_nexora_viewer": True})
         self.assertEqual(PermissionService.get_primary_role(user), "viewer")
 
+    def test_client_role(self):
+        user = _make_user(**{"nexora_studio.group_nexora_client": True})
+        self.assertEqual(PermissionService.get_primary_role(user), "client")
+
+    def test_precedence_admin_over_client(self):
+        # A user in both admin and client groups must not be demoted or misclassified; staff precedence wins
+        user = _make_user(**{"nexora_studio.group_nexora_admin": True, "nexora_studio.group_nexora_client": True})
+        self.assertEqual(PermissionService.get_primary_role(user), "admin")
+
+    def test_precedence_developer_over_client(self):
+        user = _make_user(**{"nexora_studio.group_nexora_developer": True, "nexora_studio.group_nexora_client": True})
+        self.assertEqual(PermissionService.get_primary_role(user), "developer")
+
     def test_no_group_returns_none(self):
         user = _make_user()
         self.assertEqual(PermissionService.get_primary_role(user), "none")
@@ -88,6 +101,23 @@ class TestPermissionServicePermissions(unittest.TestCase):
         perms = PermissionService.get_permissions(user)
         self.assertIn("console.access", perms)
         self.assertNotIn("projects.write", perms)
+
+    def test_client_has_portal_perms_only(self):
+        user = _make_user(**{"nexora_studio.group_nexora_client": True})
+        perms = PermissionService.get_permissions(user)
+        # Required portal permissions
+        self.assertIn("portal.access", perms)
+        self.assertIn("portal.projects.read", perms)
+        self.assertIn("portal.briefs.write", perms)
+        self.assertIn("portal.approvals.manage", perms)
+        # Forbidden console/admin permissions
+        self.assertNotIn("console.access", perms)
+        self.assertNotIn("sessions.view", perms)
+        self.assertNotIn("sessions.manage", perms)
+        self.assertNotIn("projects.manage", perms)
+        self.assertNotIn("runtimes.manage", perms)
+        self.assertNotIn("odoo.backend.access", perms)
+        self.assertNotIn("users.manage", perms)
 
     def test_result_is_deduplicated_and_sorted(self):
         user = _make_user(**{"nexora_studio.group_nexora_super_admin": True})

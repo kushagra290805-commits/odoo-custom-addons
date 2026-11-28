@@ -94,17 +94,16 @@ class ViteLauncher(models.AbstractModel):
         env = os.environ.copy()
         env['PORT'] = str(port)
 
-        # Wire existing client API token into Vite's environment
-        if 'NEXORA_CLIENT_API_TOKEN' not in env:
-            try:
-                cenv = self.env['nexora.client_environment'].search([('status', '=', 'ready')], order='id desc', limit=1)
-                if cenv:
-                    token_info = self.env['nexora.client_environment_service'].issue_client_api_token(cenv.id)
-                    if token_info and 'token' in token_info:
-                        env['NEXORA_CLIENT_API_TOKEN'] = token_info['token']
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning("ViteLauncher failed to issue client API token: %s", e)
+        # Preview startup is not a credential-provisioning operation.
+        # Never select the latest ready client or issue/rotate a credential.
+        # Never trust inherited credentials or project display names. Resolve
+        # only the explicit numeric session -> project -> environment binding.
+        env.pop('NEXORA_CLIENT_API_TOKEN', None)
+        session = runtime.runtime_id.builder_session_id if runtime else None
+        if session and session.project_id:
+            token = self.env['nexora.client_environment_service']._get_project_lead_runtime_token(session.id)
+            if token:
+                env['NEXORA_CLIENT_API_TOKEN'] = token
 
         return {
             'ready': True,

@@ -9,6 +9,11 @@
             <field name="value" />
         </record>
 
+        <record id="ai_credits_management_key" model="ir.config_parameter">
+            <field name="key">nexora.ai_credits.management_key</field>
+            <field name="value" />
+        </record>
+
         <record id="ai_credits_base_url" model="ir.config_parameter">
             <field name="key">nexora.ai_credits.base_url</field>
             <field name="value">https://api.aicredits.in/v1</field>
@@ -16,7 +21,7 @@
 
         <record id="ai_credits_default_model" model="ir.config_parameter">
             <field name="key">nexora.ai_credits.default_model</field>
-            <field name="value">z-ai/glm-5.3-flash</field>
+            <field name="value">openai/gpt-5.6-luna</field>
         </record>
 
         <record id="ai_credits_enabled" model="ir.config_parameter">
@@ -37,6 +42,12 @@
             <field name="status">active</field>
         </record>
 
+        <record id="ai_credits_model_gpt_5_6_sol" model="nexora.ai_model_catalog">
+            <field name="provider">ai_credits</field>
+            <field name="model_id">openai/gpt-5.6-sol</field>
+            <field name="name">OpenAI: GPT-5.6 Sol</field>
+            <field name="status">active</field>
+        </record>
         
         <record id="ai_credits_model_gpt_5_6_luna" model="nexora.ai_model_catalog"><field name="provider">ai_credits</field><field name="model_id">openai/gpt-5.6-luna</field><field name="name">OpenAI: GPT-5.6 Luna</field><field name="status">active</field></record><record id="provider_registry_ai_credits" model="nexora.provider.registry">
             <field name="provider_id">ai_credits</field>
@@ -48,7 +59,10 @@
             <field name="timeout">120</field>
             <field name="retry_policy">exponential</field>
             <field name="is_active" eval="True" />
-            <field name="default_model_id" ref="ai_credits_model_glm_5_3_flash" />
+            <field name="default_model_id" ref="ai_credits_model_gpt_5_6_luna" />
+            <field name="default_code_model_id" ref="ai_credits_model_gpt_5_6_luna" />
+            <field name="default_chat_model_id" ref="ai_credits_model_gpt_5_6_luna" />
+            <field name="default_reasoning_model_id" ref="ai_credits_model_gpt_5_6_sol" />
         </record>
 
     </data>

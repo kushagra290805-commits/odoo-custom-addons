@@ -55,10 +55,16 @@ class ReviewEngine(BaseGenerationEngine):
             res = runtime.tools.execute(tool_namespace, {"artifact": "serialized_payload_placeholder"}, runtime)
             if res and isinstance(res, list):
                 return res
-            return []
+            if res == []:
+                return []
+            return [{"type":"warning","severity":"warning","category":"review_coverage",
+                     "code":"native_review_invalid_result","reviewer":tool_namespace,
+                     "message":"Native review returned no valid review contract."}]
         except Exception as e:
-            _logger.warning(f"ReviewEngine: {tool_namespace} unavailable or failed: {e}")
-            return []
+            _logger.warning("ReviewEngine: %s unavailable", tool_namespace)
+            return [{"type": "warning", "severity": "warning", "category": "review_coverage",
+                     "code": "native_review_unavailable", "reviewer": tool_namespace,
+                     "message": "Native review unavailable; no approval evidence was produced."}]
 
     def review_section(self, section_name: str, code: str, runtime: 'GenerationRuntime') -> List[Dict[str, Any]]:
         """Used iteratively by the pipeline/generators to review a specific section."""

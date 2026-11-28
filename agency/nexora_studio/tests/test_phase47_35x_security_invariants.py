@@ -206,6 +206,7 @@ class TestClientApiSuperuserConfinement(TransactionCase):
 
         hostile = {
             'name': 'Legit Lead',
+            'consent': True,
             'query': 'DROP TABLE crm_lead',
             'sql': "'; UPDATE res_users SET password='x' --",
             'model': 'ir.config_parameter',
@@ -219,8 +220,9 @@ class TestClientApiSuperuserConfinement(TransactionCase):
              patch.object(ClientEnvironmentService, '_client_registry_env',
                           side_effect=fake_env):
             result = self.service.client_api_create_lead(self.token, hostile)
-        self.assertTrue(result.get('ok'), result)
-        self.assertEqual(created[0], {'name': 'Legit Lead'})
+        self.assertFalse(result.get('ok'), result)
+        self.assertEqual(result['error_code'], 'CLIENT_REQUEST_INVALID')
+        self.assertEqual(created, [])
 
 
 @tagged('post_install', '-at_install')

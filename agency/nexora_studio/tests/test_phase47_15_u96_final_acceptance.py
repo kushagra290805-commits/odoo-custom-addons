@@ -453,7 +453,8 @@ class TestU96Architecture(unittest.TestCase):
         self.assertNotIn('FINAL_VALIDATED', ctx)
         self.assertNotIn('ACCEPTANCE_COMPLETE', ctx)
         pipe = _src('services/generation/pipeline/website_generation_pipeline.py')
-        self.assertIn('GenerationState.BROWSER_VALIDATED: (OptimizationEngine(orchestrator), GenerationState.DEPLOYMENT_READY)', pipe)
+        self.assertIn('GenerationState.CONTENT_GENERATED: (OptimizationEngine(orchestrator), GenerationState.OPTIMIZATION_COMPLETED)', pipe)
+        self.assertIn("GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.DEPLOYMENT_READY)", pipe)
 
     def test_final_acceptance_lives_in_existing_contracts(self):
         ctx = _src('services/generation/core/generation_context.py')

@@ -13,8 +13,8 @@ Covers the canonical-layer contract of the frontend binding:
   * ProductGrid binding (MenuHighlights): API data, explicit projection,
     deterministic loading/empty/error states, static path unchanged
   * ContactForm binding (leads): allowlisted fields only, real submit
-    mode, duplicate-submit protection, sanitized errors, legacy mode
-    preserved
+    mode, duplicate-submit protection, sanitized errors, explicit callback
+    compatibility without fabricated success for absent handlers
   * ArchitectureEngine contact-page ContactForm composition (leads)
   * security: no nex_cli_/credential markers, no db/model/method
     selectors, no absolute/hardcoded hosts in browser-delivered code
@@ -497,11 +497,21 @@ class TestContactFormLeadBinding(unittest.TestCase):
         self.assertIn('maxLength={200}', self.component)
         self.assertIn('maxLength={4000}', self.component)
 
-    def test_legacy_mode_preserved(self):
-        # Without onSubmitLead the original demo behavior remains.
-        self.assertIn("setStatus('success')", self.component)
-        self.assertIn('if (onSubmit) onSubmit(e)', self.component)
-        self.assertIn('isLeadBound', self.component)
+    def test_explicit_callback_waits_for_submission_and_handles_failure(self):
+        import subprocess
+        handler = self.component.split('  const handleSubmit = ', 1)[1].split('\n  return (', 1)[0].rstrip().removesuffix(';')
+        script = """
+const assert=require('node:assert/strict');
+const isLeadBound=false;let status=null,errorText='',complete;
+const setStatus=x=>status=x,setErrorText=x=>errorText=x,leadErrorText=()=> 'Unavailable';
+let onSubmit=()=>new Promise(resolve=>complete=resolve);
+const handler=""" + handler + """;
+(async()=>{const pending=handler({preventDefault(){}});assert.equal(status,null);complete();await pending;assert.equal(status,'success');
+onSubmit=async()=>{throw Error('synthetic failure');};await handler({preventDefault(){}});assert.equal(status,'error');assert.equal(errorText,'Unavailable');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        result = subprocess.run(['node','-e',script],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_codegen_contactform_section(self):
         engine = CodeGenerationEngine(MagicMock())

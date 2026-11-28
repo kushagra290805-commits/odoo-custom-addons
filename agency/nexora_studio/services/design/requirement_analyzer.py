@@ -26,6 +26,10 @@ _FIELD_PATTERNS: Dict[str, re.Pattern] = {
                            re.IGNORECASE | re.MULTILINE),
     'services': re.compile(r'^\s*services\s*:\s*(.+)$',
                            re.IGNORECASE | re.MULTILINE),
+    'pages': re.compile(r'^\s*(?:required\s+pages|pages)\s*:\s*(.+)$',
+                        re.IGNORECASE | re.MULTILINE),
+    'features': re.compile(r'^\s*(?:key\s+features|features)\s*:\s*(.+)$',
+                           re.IGNORECASE | re.MULTILINE),
     'positioning': re.compile(r'^\s*(?:positioning|brand promise)\s*:\s*(.+)$',
                               re.IGNORECASE | re.MULTILINE),
     'differentiators': re.compile(r'^\s*differentiators\s*:\s*(.+)$',
@@ -114,7 +118,27 @@ class RequirementAnalyzer:
             services = [
                 s.strip().rstrip('.,')
                 for s in services_match.group(1).split(',')
-                if s.strip() and len(s.strip()) > 2
+                if s.strip() and len(s.strip()) > 1
+            ][:8]
+
+        pages_match = _FIELD_PATTERNS['pages'].search(intent)
+        pages: List[str] = []
+        if pages_match:
+            pages = [
+                p.strip().rstrip('.,')
+                for p in pages_match.group(1).split(',')
+                if p.strip() and len(p.strip()) > 1
+            ][:8]
+        if pages and not services:
+            services = list(pages)
+
+        features_match = _FIELD_PATTERNS['features'].search(intent)
+        extracted_features: List[str] = []
+        if features_match:
+            extracted_features = [
+                f.strip().rstrip('.,')
+                for f in features_match.group(1).split(',')
+                if f.strip() and len(f.strip()) > 1
             ][:8]
 
         cta_match = _FIELD_PATTERNS['cta'].search(intent)
@@ -140,6 +164,8 @@ class RequirementAnalyzer:
             req.preferences['target_audience'] = target_audience
         if services:
             req.preferences['services'] = services
+        if pages:
+            req.preferences['goals'] = pages
         if positioning:
             req.preferences['positioning'] = positioning
         if differentiators:
@@ -186,8 +212,8 @@ class RequirementAnalyzer:
             detected_domain = _match_domain(intent)
         req.preferences["domain"] = detected_domain or "Agency"
 
-        req.preferences["features"] = []
-        if re.search(r'\bblog\b', lower_intent):
+        req.preferences["features"] = list(extracted_features)
+        if re.search(r'\bblog\b', lower_intent) and "BlogSystem" not in req.preferences["features"]:
             req.preferences["features"].append("BlogSystem")
 
         return req

@@ -189,9 +189,13 @@ class TestU94OwnershipArchitecture(unittest.TestCase):
         self.assertIn(
             'GenerationState.VALIDATION_COMPLETED: (PreviewEngine(orchestrator), GenerationState.PREVIEW_READY)', src)
         self.assertIn(
-            "GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.BROWSER_VALIDATED)", src)
+            "GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.DEPLOYMENT_READY)", src)
         self.assertIn(
-            'GenerationState.BROWSER_VALIDATED: (OptimizationEngine(orchestrator), GenerationState.DEPLOYMENT_READY)', src)
+            'GenerationState.CONTENT_GENERATED: (OptimizationEngine(orchestrator), GenerationState.OPTIMIZATION_COMPLETED)', src)
+        self.assertIn(
+            'GenerationState.OPTIMIZATION_COMPLETED: (DesignOrchestrationEngine(orchestrator), GenerationState.DESIGN_ORCHESTRATED)', src)
+        self.assertIn(
+            'GenerationState.DESIGN_ORCHESTRATED: (WorkspaceGeneratorEngine(orchestrator), GenerationState.WORKSPACE_PREPARED)', src)
         # A failed engine aborts the pipeline (no false success).
         self.assertIn('raise ValueError(f"Engine execution failed: {result.error}")', src)
 

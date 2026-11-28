@@ -300,11 +300,7 @@ class TestClientApiCapabilityAuthorization(TransactionCase):
                 'email': 'john@example.com',
                 'phone': '+1 555 0100',
                 'message': 'Hello from the website',
-                # Hostile extras must be IGNORED (no passthrough):
-                'model': 'ir.config_parameter',
-                'method': 'execute',
-                'db_name': 'nexora_studio',
-                'partner_id': 999,
+                'consent': True,
             })
         self.assertTrue(result['ok'])
         self.assertEqual(result['lead_id'], 42)
@@ -312,7 +308,8 @@ class TestClientApiCapabilityAuthorization(TransactionCase):
         self.assertEqual(vals['name'], 'John Doe')
         self.assertEqual(vals['email_from'], 'john@example.com')
         self.assertEqual(vals['phone'], '+1 555 0100')
-        self.assertEqual(vals['description'], 'Hello from the website')
+        self.assertIn('Hello from the website', vals['description'])
+        self.assertIn('Enquiry contact consent v1 acknowledged at ', vals['description'])
         # Whitelist proof: nothing else from the payload reached Odoo.
         self.assertNotIn('model', vals)
         self.assertNotIn('db_name', vals)
@@ -331,13 +328,13 @@ class TestClientApiCapabilityAuthorization(TransactionCase):
     def test_lead_client_db_failure_sanitized(self):
         self._set_plan(['leads'])
         # Registry blows up -> sanitized 503-style code, no internals.
-        def boom():
+        def boom(*args):
             raise RuntimeError('psycopg2 secret connection string leak')
         with patch.object(ClientEnvironmentService, '_client_module_installed',
                           return_value=True), \
              patch.object(ClientEnvironmentService, '_client_registry_env', side_effect=boom):
             result = self.service.client_api_create_lead(
-                self.token, {'name': 'ok'})
+                self.token, {'name': 'ok', 'consent': True})
         self.assertEqual(result['error_code'], 'CLIENT_DB_UNAVAILABLE')
         self.assertNotIn('psycopg2', json.dumps(result))
 

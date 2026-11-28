@@ -21,6 +21,14 @@ class ProjectPlannerService(models.AbstractModel):
         if not session.exists():
             return {'status': 'error', 'error': 'Session not found'}
 
+        # Check the existing runtime configuration owner before paid planning.
+        # Validation is read-only; planning must not silently lock/edit it.
+        try:
+            self.env['nexora.builder_configuration_service'].validate_configuration(
+                session.builder_configuration_id.id)
+        except Exception as exc:
+            return {'status': 'error', 'error': str(exc)}
+
         # Derive workspace path from session
         workspace_path = getattr(session, 'workspace_path', None) or f'/tmp/nexora_workspace/{session.id}'
 
@@ -79,7 +87,10 @@ class ProjectPlannerService(models.AbstractModel):
                 'requirements': requirements,
                 'session_id': session.id,
                 'ai_provider': provider_key,
-                'ai_model': model
+                'ai_model': model,
+                'requested_provider': provider_key,
+                'requested_model': model,
+                'execution_role': 'executor',
             })
         })
 
@@ -91,13 +102,50 @@ class ProjectPlannerService(models.AbstractModel):
             'message': f'Planning job {job_uuid} queued for session {session.name}.',
         })
 
+        # Mark any prior execution plan as validating so stale plans are not used while re-planning
+        plan_model = self.env.get('nexora.execution_plan')
+        if plan_model is not None:
+            try:
+                plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                prior_plans = plan_tbl.search([('builder_session_id', '=', session.id)])
+                for p in prior_plans:
+                    if getattr(p, 'status', None) in ('validated', 'completed', 'failed'):
+                        p.write({'status': 'validating'})
+            except Exception as e:
+                _logger.warning("Could not mark prior execution plans as validating for session %s: %s", session.id, e)
+
         # Launch the Generation Orchestrator — pass the job record (not ID)
         orchestrator = self.env['nexora.generation_orchestrator']
         try:
             orchestrator.execute_job(job)
+            if getattr(job, 'status', None) in ('failed', 'error', 'cancelled'):
+                err_msg = getattr(job, 'error_message', None) or 'Planner orchestration failed'
+                if plan_model is not None:
+                    try:
+                        plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                        for p in plan_tbl.search([('builder_session_id', '=', session.id)]):
+                            if getattr(p, 'status', None) == 'validating':
+                                p.write({'status': 'failed'})
+                    except Exception:
+                        pass
+                self.env['nexora.runtime_event'].create({
+                    'builder_session_id': session.id,
+                    'runtime_type': 'ai',
+                    'event_type': RuntimeEvents.PLANNER_FAILED,
+                    'message': f"Planner orchestration failed: {err_msg}",
+                })
+                return {'status': 'error', 'error': str(err_msg)}
             return {'status': 'success', 'job_id': job.id, 'job_uuid': job_uuid}
         except Exception as e:
             _logger.error(f"Failed to run planner job: {e}")
+            if plan_model is not None:
+                try:
+                    plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+                    for p in plan_tbl.search([('builder_session_id', '=', session.id)]):
+                        if getattr(p, 'status', None) == 'validating':
+                            p.write({'status': 'failed'})
+                except Exception:
+                    pass
             self.env['nexora.runtime_event'].create({
                 'builder_session_id': session.id,
                 'runtime_type': 'ai',
@@ -108,15 +156,84 @@ class ProjectPlannerService(models.AbstractModel):
 
 
     @api.model
+    def get_session_requirements(self, session_id):
+        """Return the latest persisted planning requirements dict for a builder session."""
+        try:
+            target_sid = int(session_id)
+            job_model = self.env['nexora.generation_job']
+            job_tbl = job_model.sudo() if hasattr(job_model, 'sudo') else job_model
+            jobs = job_tbl.search(
+                [('builder_session_id', '=', target_sid)],
+                order='id desc',
+                limit=10,
+            )
+            fallback_reqs = {}
+            for job in jobs:
+                raw_job_sid = getattr(job, 'builder_session_id', None)
+                job_sid = getattr(raw_job_sid, 'id', raw_job_sid)
+                if job_sid is not None and job_sid is not False and int(job_sid) != target_sid:
+                    continue
+                if not getattr(job, 'metadata_json', None):
+                    continue
+                try:
+                    meta = json.loads(job.metadata_json)
+                except Exception:
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                meta_sid = meta.get('session_id')
+                if meta_sid is not None and int(meta_sid) != target_sid:
+                    continue
+                reqs = meta.get('requirements')
+                if isinstance(reqs, dict) and any(str(v).strip() for v in reqs.values() if v is not None):
+                    job_status = getattr(job, 'status', None)
+                    if job_status not in ('failed', 'error', 'cancelled'):
+                        return reqs
+                    if not fallback_reqs:
+                        fallback_reqs = reqs
+            return fallback_reqs
+        except Exception as e:
+            _logger.warning("Failed to read session planning requirements for %s: %s", session_id, e)
+        return {}
+
+    @api.model
     def get_plan_status(self, session_id):
-        plan = self.env['nexora.execution_plan'].sudo().search([('builder_session_id', '=', int(session_id))], limit=1)
+        target_sid = int(session_id)
+        reqs = self.get_session_requirements(target_sid)
+        plan_model = self.env['nexora.execution_plan']
+        plan_tbl = plan_model.sudo() if hasattr(plan_model, 'sudo') else plan_model
+        plan = plan_tbl.search(
+            [('builder_session_id', '=', target_sid)],
+            order='id desc',
+            limit=1,
+        )
+
+        session_status = None
+        has_active_version = False
+        session_model = self.env.get('nexora.builder_session') if hasattr(self.env, 'get') else None
+        if session_model is not None:
+            try:
+                sess_tbl = session_model.sudo() if hasattr(session_model, 'sudo') else session_model
+                sess = sess_tbl.browse(target_sid)
+                if sess and (not hasattr(sess, 'exists') or sess.exists()):
+                    session_status = getattr(sess, 'status', None)
+                    has_active_version = bool(getattr(sess, 'active_version_id', False))
+            except Exception:
+                pass
+
         if not plan:
-            return {'status': 'not_found'}
+            res = {'status': 'not_found'}
+            if reqs:
+                res['requirements'] = reqs
+            if session_status:
+                res['session_status'] = session_status
+                res['has_active_version'] = has_active_version
+            return res
             
         stages_data = []
-        for stage in plan.stage_ids:
+        for stage in (getattr(plan, 'stage_ids', None) or []):
             tasks_data = []
-            for task in stage.task_ids:
+            for task in (getattr(stage, 'task_ids', None) or []):
                 tasks_data.append({
                     'name': task.name,
                     'objective': task.objective,
@@ -130,13 +247,23 @@ class ProjectPlannerService(models.AbstractModel):
                 'tasks': tasks_data
             })
             
-        blueprint = plan.project_blueprint_id
-        
-        return {
-            'status': plan.status,
+        blueprint = getattr(plan, 'project_blueprint_id', None) or getattr(plan, 'blueprint_id', None)
+        effective_status = plan.status
+        if session_status in ('preparing', 'generating') and effective_status == 'validated':
+            effective_status = 'executing'
+
+        result = {
+            'status': effective_status,
+            'plan_id': getattr(plan, 'id', None),
             'blueprint': {
                 'information_architecture': blueprint.information_architecture if blueprint else '',
                 'seo_requirements': blueprint.seo_requirements if blueprint else ''
             },
             'stages': stages_data
         }
+        if reqs:
+            result['requirements'] = reqs
+        if session_status:
+            result['session_status'] = session_status
+            result['has_active_version'] = has_active_version
+        return result

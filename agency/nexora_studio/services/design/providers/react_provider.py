@@ -309,6 +309,7 @@ export const clientApi = {
       email: String((payload && payload.email) || '').slice(0, 200) || null,
       message: String((payload && payload.message) || '').slice(0, 4000) || null,
     };
+    if (payload && payload.consent === true) lead.consent = true;
     return clientApiRequest('/leads', {
       method: 'POST',
       body: JSON.stringify(lead),
@@ -470,6 +471,7 @@ export default CartContext;
         secure: false,
         configure: (proxy) => {
           proxy.on('proxyReq', (proxyReq) => {
+            proxyReq.removeHeader('authorization');
             const token = process.env.NEXORA_CLIENT_API_TOKEN || '';
             if (token) {
               proxyReq.setHeader('authorization', 'Bearer ' + token);

@@ -46,6 +46,7 @@ class BuilderSession(models.Model):
     ], string='Status', default='draft', required=True, tracking=True)
     
     project_name = fields.Char(string='Project Name')
+    project_id = fields.Many2one('nexora.project', string='Canonical Project', index=True, ondelete='set null', copy=False)
     target_workspace_path = fields.Char(string='Target Workspace Path', help='Path provided by the Generation Engine')
     
     workspace_id = fields.Many2one('nexora.workspace', string='Linked Workspace', ondelete='set null')
@@ -268,8 +269,12 @@ class BuilderSession(models.Model):
             service.start_session(record)
             
     # [MIGRATION]: React Developer API endpoint (Future REST: POST /api/v1/sessions/{id}/stop)
-    def action_stop_runtime(self):
+    def action_stop_runtime(self, report_stop=False):
         service = self.env['nexora.builder_session_service']
+        if report_stop:
+            self.ensure_one()
+            return service.normalize_stop_report(
+                self.id, service.stop_session(self, report_stop=True))
         for record in self:
             service.stop_session(record)
             
@@ -292,10 +297,31 @@ class BuilderSession(models.Model):
             service.recover_session(record)
 
     # [MIGRATION]: Administration endpoint (Future REST: DELETE /api/v1/sessions/{id})
-    def action_destroy_session(self):
+    def action_destroy_session(self, report_cleanup=False):
         service = self.env['nexora.builder_session_service']
+        if report_cleanup:
+            self.ensure_one()
+            return service.normalize_destroy_report(
+                self.id, service.destroy_session(self, report_cleanup=True))
+        incomplete = False
         for record in self:
-            service.destroy_session(record)
+            result = service.normalize_destroy_report(
+                record.id, service.destroy_session(record, report_cleanup=True))
+            incomplete |= result['cancelled'] is not True or result['cleanup'] not in ('completed', 'not_required')
+        if incomplete:
+            return {
+                'type': 'ir.actions.client', 'tag': 'display_notification',
+                'params': {'title': 'Workspace cleanup not confirmed', 'type': 'warning', 'sticky': True,
+                           'message': 'Cleanup failed or is unverified for one or more sessions. Files may be partially or already removed. Runtime stop is not verified.'},
+            }
+
+    def get_current_review_evidence(self):
+        """Select the current canonical version's own review, without fallback."""
+        self.ensure_one()
+        version = self.active_version_id
+        if not version or version.session_id.id != self.id:
+            return {'session_id': self.id, 'version_id': False, 'snapshot_valid': False}
+        return version.get_review_evidence()
 
     # Phase 47.31 (ADR-0082): canonical Console generation entry through the
     # FastAPI BFF. A thin record wrapper in the exact action_* precedent of
@@ -305,8 +331,18 @@ class BuilderSession(models.Model):
     # NOT resurrected.
     def action_run_generation(self):
         service = self.env['nexora.builder_session_service']
+        self.ensure_one()
         for record in self:
-            service.run_generation(record)
+            result = service.run_generation(record)
+            if isinstance(result, dict):
+                return result
+            review_events = self.env['nexora.runtime_event'].search([
+                ('builder_session_id','=',record.id), ('runtime_type','=','generation_review')], order='id desc',limit=1)
+            import json
+            review = json.loads(review_events.message).get('review_result', {}) if review_events else {}
+            if record.status == 'completed' and review.get('decision') == 'accepted' and review.get('contract_valid') is True:
+                return {'status':'success','review':review}
+            return {'status':'error','error':'Supervisor acceptance is unverified.','review':review}
 
     # [MIGRATION]: Administration endpoint (UI Navigation)
     def action_view_originating_job(self):

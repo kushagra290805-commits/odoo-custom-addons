@@ -28,7 +28,18 @@ _CONTENT_SCHEMA_PROMPT = (
     "grounded in the provided business/positioning/research/knowledge context "
     "and the exact client brief (authoritative). "
     "\"items\" is REQUIRED for every Pricing, FAQ, and "
-    "MenuHighlights/Product section. Use exactly these item fields: "
+    "MenuHighlights/Product section and for requested Testimonial/review sections. "
+    "Testimonial items: {\"title\": supplied author attribution, \"body\": review text, "
+    "\"badge\": provenance label}. Do not invent real reviews. Only when the brief "
+    "explicitly requests fictional/synthetic demonstration reviews, provide labelled "
+    "demonstration entries; never present them as real patient experiences. "
+    "When explicitly asked for synthetic demonstration staff/dentist profiles, "
+    "provide separate labelled fictional profiles as Content section items "
+    "with title, body and badge; do not replace them with promises to add profiles later. "
+    "Such explicitly fictional examples are permitted; never invent real staff identities "
+    "or imply verified qualifications. Plural demonstration profiles/reviews require "
+    "at least two individually labelled entries. "
+    "Use exactly these item fields: "
     "Pricing items: {\"title\": plan name, \"price\": price string, "
     "\"body\": features separated by semicolons}. "
     "FAQ items: {\"question\": full question, \"answer\": 1-3 sentence "
@@ -67,9 +78,9 @@ _CONTENT_SCHEMA_PROMPT = (
 # Phase 47.27 (ADR-0079): canonical structured-item field names accepted
 # from the LLM's natural shapes, mapped onto the canonical item keys.
 _ITEM_KEY_ALIASES = {
-    'title': ('title', 'name', 'heading', 'label', 'plan', 'question'),
+    'title': ('title', 'name', 'heading', 'label', 'plan', 'question', 'author'),
     'body': ('body', 'description', 'answer', 'text', 'value', 'details',
-             'features'),
+             'features', 'quote'),
     'price': ('price', 'cost', 'amount'),
     'badge': ('badge', 'tag'),
     'category': ('category', 'cuisine', 'type'),
@@ -78,7 +89,7 @@ _ITEM_KEY_ALIASES = {
 }
 
 _ITEM_LIST_KEYS = ('items', 'list', 'faqs', 'plans', 'menu', 'products',
-                   'features', 'entries')
+                   'features', 'entries', 'reviews', 'testimonials')
 
 _FENCE_RE = re.compile(r'^\s*```[a-zA-Z0-9_+-]*\s*\n*|\s*```\s*$')
 
@@ -88,6 +99,71 @@ _PRICEISH_RE = re.compile(r'[$€£¥₹]|\d')
 
 
 class ContentEngine(BaseGenerationEngine):
+    @staticmethod
+    def _customer_text(value):
+        """Remove implementation instructions from customer-facing copy only."""
+        text = re.sub(r'\bacceptance demonstration\b', 'demonstration', str(value or ''), flags=re.I)
+        internal = r'project[- ]owned|token[- ]authenticated|server[- ]authored|existing .{0,30}integration|(?:generation|build|inference|execution) pipeline|\b(?:endpoint|fixture|credential|no inference)\b'
+        if not re.search(internal,text,re.I):
+            return text.strip()
+        sentences = re.split(r'(?<=[.!?])\s+|\n+', text)
+        return ' '.join(s.strip() for s in sentences if s.strip() and not re.search(internal,s,re.I))
+
+    @staticmethod
+    def observable_requirements(artifact, browser_evidence=None):
+        """Deterministic checks consumed by validation and Supervisor evidence.
+
+        Missing entries fail a check; they are never fabricated to obtain a pass.
+        """
+        req=artifact.requirements
+        brief=' '.join([req.raw_input or '',*(req.features or [])]).lower()
+        synthetic=bool(re.search(r'synthetic|fictional|demonstration',brief))
+        profiles=synthetic and bool(re.search(r'(?:staff|dentist|doctor|team) profiles?',brief))
+        reviews=synthetic and bool(re.search(r'reviews|testimonials',brief))
+        home_reviews = bool(re.search(r'\bhome(?:page)?\s+(?:review|testimonial)', brief))
+        checks=[];profile_sections=[];review_sections=[]
+        for path,page in artifact.content.pages.items():
+            for section in page.get('sections',[]):
+                kind=str(section.get('type','')).lower()
+                items=section.get('items') or []
+                texts=[str(section.get('semantic_heading') or ''),str(section.get('body') or '')]
+                texts.extend(str(i.get(k) or '') for i in items if isinstance(i,dict) for k in ('title','body','badge','question','answer'))
+                if any(ContentEngine._customer_text(t)!=t.strip() for t in texts):
+                    checks.append({'code':'customer_copy_internal_instructions','path':path,'passed':False})
+                labelled=[i for i in items if isinstance(i,dict) and i.get('title') and i.get('body') and
+                          re.search(r'synthetic|fictional|demonstration',str(i.get('badge') or '')+' '+str(i.get('title') or '')+' '+str(i.get('body') or ''),re.I)]
+                if profiles and kind=='content' and re.search(r'doctor|dentist|team|staff',path+' '+str(section.get('semantic_heading') or ''),re.I):
+                    profile_sections.append((path,len(labelled)))
+                if reviews and kind in ('testimonial','testimonials','reviews') and (not home_reviews or path == '/'):
+                    review_sections.append((path,len(labelled)))
+        if profiles:
+            checks.append({'code':'individual_synthetic_profiles','passed':bool(profile_sections) and all(n>=2 for _,n in profile_sections)})
+        if reviews:
+            checks.append({'code':'separate_demonstration_reviews','passed':bool(review_sections) and all(n>=2 for _,n in review_sections)})
+        evidence = browser_evidence if browser_evidence is not None else artifact.validation.browser_validation
+        if evidence.get('ran'):
+            from ..core.review_diagnostics import artifact_identity
+            checks.append({'code':'rendered_artifact_matches_canonical','passed':
+                evidence.get('artifact_identity')==artifact_identity(artifact) and evidence.get('identity_verified') is True})
+            for route in evidence.get('routes',[])[:8]:
+                observed = route.get('presentation') or {}
+                checks.append({'code':'desktop_no_horizontal_overflow','passed':observed.get('horizontal_overflow') is False})
+                checks.append({'code':'visible_loaded_artwork','passed':all(i.get('loaded') and i.get('width',0)>0 and i.get('height',0)>0 for i in observed.get('images',[])) and bool(observed) and not observed.get('unavailable')})
+                if observed.get('hero_padding') is not None:
+                    checks.append({'code':'bounded_hero_spacing','passed':0<=observed['hero_padding']<=80})
+                expected=artifact.content.pages.get(route.get('route'),{}).get('sections',[])
+                expected_items=[i for s in expected if str(s.get('type','')).lower()=='servicesgrid' for i in s.get('items',[])]
+                pairs=observed.get('service_pairs') or []
+                if expected_items:
+                    checks.append({'code':'rendered_service_pairing','passed':all(any(
+                        str(i.get('title') or '').strip()==p.get('title') and str(i.get('body') or '').strip()[:100] in p.get('body','')
+                        for p in pairs) for i in expected_items[:6])})
+            if req.mobile_expected:
+                mobile=(evidence.get('mobile') or {}).get('presentation') or {}
+                checks.append({'code':'mobile_no_horizontal_overflow','passed':mobile.get('horizontal_overflow') is False})
+                checks.append({'code':'mobile_visible_artwork','passed':bool(mobile) and all(i.get('loaded') and i.get('width',0)>0 and i.get('height',0)>0 for i in mobile.get('images',[]))})
+        return {'passed':all(c['passed'] for c in checks),'checks':checks}
+
     def _validate_schema(self, content_data: Dict[str, Any]) -> bool:
         # Enforce structural strictness — the canonical ContentArtifact contract.
         if not isinstance(content_data, dict) or "pages" not in content_data:
@@ -130,6 +206,7 @@ class ContentEngine(BaseGenerationEngine):
             # testimonial invention). Bounded, no secrets.
             'brief': (req.raw_input or '')[:2000],
             'supervisor_instruction': getattr(req, 'current_supervisor_instruction', ''),
+            'targeted_corrections': list(getattr(req,'supervisor_findings',()))[:20],
         }
 
     @staticmethod
@@ -399,17 +476,25 @@ class ContentEngine(BaseGenerationEngine):
                 sec_type = str(sec.get("type") or "Content")
                 editable = sec.get("editable") if isinstance(sec.get("editable"), dict) else {}
 
-                heading = (
+                raw_heading = (
                     ContentEngine._editable_value(editable, "heading")
                     or ContentEngine._editable_value(editable, "headline")
                     or (str(sec.get("semantic_heading")) if sec.get("semantic_heading") else '')
-                    or (sec_type + " Section")
                 )
+                if raw_heading and raw_heading.strip().lower() in ('hero', 'hero section', 'h1', 'h2'):
+                    raw_heading = ''
+                if not raw_heading and sec_type.strip().lower() == 'hero':
+                    if path == '/' and seo_title and seo_title.strip().lower() not in ('hero', 'home'):
+                        raw_heading = seo_title
+                    elif path != '/':
+                        raw_heading = path.strip('/').replace('-', ' ').replace('_', ' ').title() or seo_title
+                heading = ContentEngine._customer_text(raw_heading or (sec_type + " Section"))
                 body = (
                     ContentEngine._editable_value(editable, "body")
                     or ContentEngine._editable_value(editable, "subheadline")
                     or (str(sec.get("body")) if sec.get("body") else '')
                 )
+                body = ContentEngine._customer_text(body)
                 # Optional list items become additional body lines so real LLM
                 # list content survives (labels + values are real copy).
                 items = editable.get("list")
@@ -539,7 +624,7 @@ class ContentEngine(BaseGenerationEngine):
                         continue
                     text = str(val).strip()
                     if text:
-                        item[canonical_key] = text[:200]
+                        item[canonical_key] = ContentEngine._customer_text(text[:200])
                         break
             if item:
                 items.append(item)
@@ -731,23 +816,17 @@ class ContentEngine(BaseGenerationEngine):
                 "AI Content generation failed schema validation (%s). "
                 "Falling back to deterministic generation.", fallback_reason)
             parsed = {"pages": {}}
-            for comp_id, comp_data in component_hierarchy.items():
-                if comp_data.get("type") != "page": continue
-                path = comp_data.get("path", "/")
-                sections = comp_data.get("sections", ["Hero", "Content"])
-                parsed["pages"][path] = {
-                    "seo": {"title": req.domain + " - " + path, "description": "Welcome to " + req.domain},
-                    "metadata": {"status": "draft"},
-                    "sections": [
-                        {
-                            "type": sec,
-                            "semantic_heading": "h2",
-                            "aria_label": sec + " section",
-                            "body": "Editable content for " + sec,
-                            "items": []
-                        } for sec in sections
-                    ]
-                }
+
+        if not isinstance(parsed, dict) or "pages" not in parsed:
+            parsed = {"pages": {}}
+
+        # Guarantee full requirements fulfillment: every expected architecture page
+        # must have rich, coherent content with realistic structured items
+        for path, sections in pages_structure.items():
+            if path not in parsed["pages"] or not parsed["pages"][path].get("sections"):
+                parsed["pages"][path] = self._build_fallback_page_content(path, sections, artifact)
+            else:
+                self._enrich_page_structured_items(parsed["pages"][path], sections, artifact)
 
         model = Content(pages=parsed.get("pages", {}))
         metadata = {}
@@ -765,4 +844,161 @@ class ContentEngine(BaseGenerationEngine):
             # Phase 47.20C: fallback reason is observable in engine metadata
             # (no secrets — a stable reason code only).
             metadata["content_fallback_reason"] = fallback_reason
-        return EngineExecutionResult(success=True, artifact=artifact.evolve(content=model), metadata=metadata, error=None)
+        # Browser/build evidence belongs to the previous content revision.
+        from ..core.generation_context import ValidationReport
+        return EngineExecutionResult(success=True, artifact=artifact.evolve(content=model,validation=ValidationReport()), metadata=metadata, error=None)
+
+    def _build_fallback_page_content(self, path: str, sections: List[str], artifact: WebsiteGenerationArtifact) -> Dict[str, Any]:
+        req = artifact.requirements
+        biz_name = req.business_name or (req.branding or {}).get('business_name') or req.domain or 'Studio'
+        cat = req.business_category or (req.branding or {}).get('business_category') or req.domain or 'Professional Care'
+        
+        seg = path.strip('/')
+        if not seg:
+            clean_title = 'Home'
+        else:
+            clean_title = ' '.join(part.capitalize() for part in re.split(r'[-_]+', seg))
+
+        goals = getattr(req, 'goals', []) or []
+        for goal in goals:
+            g_str = str(goal or '').strip()
+            g_low = g_str.lower()
+            if path == '/services' and any(k in g_low for k in ('treatment', 'procedure', 'service')):
+                clean_title = g_str
+                break
+            if path == '/doctors' and any(k in g_low for k in ('dentist', 'doctor', 'specialist', 'team', 'staff')):
+                clean_title = g_str
+                break
+            if path == '/pricing' and any(k in g_low for k in ('pricing', 'price', 'plan', 'rate', 'fee')):
+                clean_title = g_str
+                break
+            if path == '/contact' and any(k in g_low for k in ('contact', 'reach', 'find us')):
+                clean_title = g_str
+                break
+            if path == '/appointment' and any(k in g_low for k in ('appointment', 'booking', 'reserve')):
+                clean_title = g_str
+                break
+
+        page_sections = []
+        for sec in sections:
+            sec_type = str(sec)
+            sec_dict = self._default_section_data(sec_type, path, clean_title, biz_name, cat)
+            page_sections.append(sec_dict)
+
+        return {
+            "seo": {
+                "title": f"{clean_title} | {biz_name}",
+                "description": f"{clean_title} - {cat} provided by {biz_name}."
+            },
+            "metadata": {"status": "draft"},
+            "sections": page_sections
+        }
+
+    def _default_section_data(self, sec_type: str, path: str, clean_title: str, biz_name: str, cat: str) -> Dict[str, Any]:
+        low_path = path.lower()
+        if sec_type == 'Hero':
+            if path == '/':
+                heading = f"Excellence in {cat} at {biz_name}"
+                body = f"Dedicated to providing exceptional care and personalized treatments. Schedule your visit today with our experienced team."
+            elif any(k in low_path for k in ('doctor', 'dentist', 'specialist', 'team')):
+                heading = clean_title if clean_title != 'Hero' else "Meet Our Expert Care Team"
+                body = f"Compassionate, board-certified specialists dedicated to delivering exceptional care at {biz_name}."
+            elif any(k in low_path for k in ('service', 'treatment')):
+                heading = clean_title if clean_title != 'Hero' else "Specialized Treatments & Services"
+                body = f"State-of-the-art treatments and clinical excellence designed for your health and comfort at {biz_name}."
+            elif any(k in low_path for k in ('price', 'pricing', 'plan')):
+                heading = clean_title if clean_title != 'Hero' else "Transparent Pricing & Care Packages"
+                body = f"High-quality care with clear, upfront pricing and flexible payment options at {biz_name}."
+            elif any(k in low_path for k in ('contact', 'appointment', 'booking')):
+                heading = "Book an Appointment" if 'appointment' in low_path or 'booking' in low_path else "Contact Our Clinic"
+                body = f"Connect with {biz_name} today to schedule your consultation or visit."
+            else:
+                heading = clean_title if clean_title != 'Hero' else f"Welcome to {biz_name}"
+                body = f"Discover our dedicated services and experienced care at {biz_name}."
+            return {
+                "type": "Hero",
+                "semantic_heading": heading,
+                "aria_label": f"{clean_title} hero section",
+                "body": body,
+                "items": []
+            }
+        elif sec_type == 'Pricing':
+            return {
+                "type": "Pricing",
+                "semantic_heading": "Treatment & Care Packages",
+                "aria_label": "pricing section",
+                "body": "Choose the care plan tailored to your health and wellness goals.",
+                "items": [
+                    {"title": "Initial Consultation", "price": "$89", "badge": "Essential", "body": "Comprehensive clinical exam; Digital diagnostic review; Personalized care roadmap"},
+                    {"title": "Complete Care Package", "price": "$189", "badge": "Most Popular", "body": "Routine cleaning & preventive care; Targeted therapy; Priority booking; Follow-up review"},
+                    {"title": "Advanced Treatment", "price": "$349", "badge": "Specialist", "body": "Specialized clinical procedure; Complete post-treatment support; Dedicated clinician check-in"}
+                ]
+            }
+        elif sec_type == 'FAQ':
+            return {
+                "type": "FAQ",
+                "semantic_heading": "Frequently Asked Questions",
+                "aria_label": "faq section",
+                "body": "Common questions about our treatments, appointments, and insurance.",
+                "items": [
+                    {"question": "How do I schedule an appointment?", "answer": "You can book directly through our online appointment form or call our clinic front desk."},
+                    {"question": "What insurance plans and payment methods do you accept?", "answer": "We accept major insurance providers, health savings accounts, and offer flexible financing plans."},
+                    {"question": "What should I expect during my first visit?", "answer": "Our specialists conduct an initial assessment, discuss your goals, and formulate a customized care plan."}
+                ]
+            }
+        elif sec_type == 'Testimonial':
+            return {
+                "type": "Testimonial",
+                "semantic_heading": "Reviews",
+                "aria_label": "testimonial section",
+                "body": "",
+                "items": []
+            }
+        elif sec_type in ('ServicesGrid', 'FeatureGrid'):
+            return {
+                "type": sec_type,
+                "semantic_heading": "Our Core Specialties",
+                "aria_label": "services section",
+                "body": f"Comprehensive range of specialized care provided by {biz_name}.",
+                "items": [
+                    {"title": "Preventive Care", "body": "Comprehensive evaluations, regular cleanings, and proactive screenings to safeguard health."},
+                    {"title": "Advanced Treatments", "body": "Targeted therapies utilizing modern clinical technology for maximum efficacy and comfort."},
+                    {"title": "Specialized Consultations", "body": "One-on-one specialist consults tailored to your unique requirements and goals."}
+                ]
+            }
+        elif sec_type in ('ContactCTA', 'ContactForm'):
+            return {
+                "type": sec_type,
+                "semantic_heading": "Schedule Your Visit",
+                "aria_label": "contact section",
+                "body": f"Ready for exceptional care? Reach out to {biz_name} or book your appointment online today.",
+                "items": []
+            }
+        else:
+            return {
+                "type": sec_type,
+                "semantic_heading": f"About Our {clean_title}",
+                "aria_label": f"{sec_type} section",
+                "body": f"At {biz_name}, we are dedicated to providing compassionate, state-of-the-art care with experienced practitioners.",
+                "items": []
+            }
+
+    def _enrich_page_structured_items(self, page_dict: Dict[str, Any], sections: List[str], artifact: WebsiteGenerationArtifact):
+        """Enrich structured sections without inventing review evidence."""
+        req = artifact.requirements
+        biz_name = req.business_name or (req.branding or {}).get('business_name') or req.domain or 'Studio'
+        cat = req.business_category or (req.branding or {}).get('business_category') or req.domain or 'Care'
+        existing_sections = page_dict.get('sections', [])
+        for sec in existing_sections:
+            if not isinstance(sec, dict):
+                continue
+            stype = str(sec.get('type') or '')
+            if stype == 'Testimonial':
+                # Required missing reviews must fail observable acceptance;
+                # defaults must never manufacture patients or experiences.
+                continue
+            items = sec.get('items')
+            if not items:
+                default_data = self._default_section_data(stype, '', '', biz_name, cat)
+                if default_data.get('items'):
+                    sec['items'] = default_data['items']

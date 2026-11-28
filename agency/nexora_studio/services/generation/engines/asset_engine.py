@@ -62,11 +62,14 @@ class AssetEngine(BaseGenerationEngine):
                 "content": self._build_hero_visual(
                     req.business_name or req.branding.get("business_name", "") or req.domain,
                     req.domain,
+                    req.business_category or req.branding.get('business_category',''),
                 ),
                 "metadata": {
                     "alt": f"{req.business_name or req.domain} hero visual",
                     "ownership": "nexora_generated",
                     "generated": True,
+                    "industry":req.business_category or req.branding.get('business_category','') or req.domain,
+                    "kind":"industry_illustration",
                 },
             })
             seen_assets.add("hero_visual")
@@ -595,19 +598,34 @@ class AssetEngine(BaseGenerationEngine):
         return False
 
     @staticmethod
-    def _build_hero_visual(business_name: str, domain: str) -> str:
+    def _build_hero_visual(business_name: str, domain: str, business_category: str = '') -> str:
         """Produce a deterministic, branded hero visual (SVG).
 
         Not an LLM call and not fetched from any external stock library: a
         genuine, self-contained gradient + abstract line composition carrying
         the business name and domain. Deterministic by design so that the
         output is reproducible and carries no licensing surface."""
-        name = (business_name or domain or 'Nexora Studio').strip()
-        domain = (domain or 'Studio').strip()
-        safe_name = (name
-                     .replace('&', '&amp;')
-                     .replace('<', '&lt;')
-                     .replace('>', '&gt;'))
+        from html import escape
+        from .content_engine import ContentEngine
+        name = ContentEngine._customer_text(business_name or domain or 'Studio').strip()
+        domain = ContentEngine._customer_text(business_category or domain or 'Illustration').strip()
+        safe_name = escape(name, quote=True)
+        safe_label = escape(domain.upper(), quote=True)
+        import textwrap
+        lines = textwrap.wrap(name,width=42) or ['Studio']
+        if len(lines)>3:
+            lines = lines[:2]+[lines[2][:39]+'…']
+        font_size = 34 if len(lines)>1 else 48
+        name_markup = ''.join('<text x="120" y="%s" font-family="Inter, system-ui, sans-serif" '
+                              'font-size="%s" font-weight="700" fill="#f5efe6">%s</text>' %
+                              (720-(len(lines)-1-index)*44,font_size,escape(line,quote=True))
+                              for index,line in enumerate(lines))
+        dental = bool(re.search(r'dental|dentist|dentistry',domain,re.I))
+        motif = ('<path d="M440 190 C350 150 310 240 350 335 C380 400 390 550 440 570 '
+                 'C485 585 480 415 520 415 C560 415 555 585 600 570 C650 550 660 400 690 335 '
+                 'C730 240 690 150 600 190 C540 218 500 218 440 190Z" '
+                 'fill="none" stroke="url(#heroAccent)" stroke-width="10"/>' if dental else
+                 '<path d="M120 640 L420 320 L720 600 L1080 240"/>')
         return (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" '
             'role="img" aria-label="' + safe_name + ' hero visual">'
@@ -624,17 +642,15 @@ class AssetEngine(BaseGenerationEngine):
             '<rect width="1200" height="800" fill="url(#heroSky)"/>'
             '<g stroke="url(#heroAccent)" stroke-width="3" fill="none" '
             'opacity="0.85">'
-            '<path d="M120 640 L420 320 L720 600 L1080 240"/>'
+            + motif +
             '<path d="M120 680 L300 500 L520 660 L760 440 L1080 560"/>'
             '</g>'
             '<circle cx="960" cy="180" r="60" fill="none" stroke="url(#heroAccent)" '
             'stroke-width="4"/>'
             '<circle cx="960" cy="180" r="24" fill="url(#heroAccent)"/>'
-            '<text x="120" y="720" font-family="Inter, system-ui, sans-serif" '
-            'font-size="64" font-weight="700" fill="#f5efe6">' + safe_name +
-            '</text>'
+            + name_markup +
             '<text x="122" y="760" font-family="Inter, system-ui, sans-serif" '
-            'font-size="28" fill="#d6b58a" letter-spacing="4">' + domain.upper() +
+            'font-size="28" textLength="900" lengthAdjust="spacing" fill="#d6b58a" letter-spacing="4">' + safe_label +
             '</text>'
             '</svg>'
         )

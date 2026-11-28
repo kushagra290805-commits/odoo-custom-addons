@@ -27,7 +27,7 @@ class CapabilityResolver:
             }
             if namespace in provider_map:
                 try:
-                    self.repository.env['nexora.capability_providers_service'].register_all_providers()
+                    self.repository.env['nexora.capability_providers_service'].register_all_providers(namespace=namespace)
                     manifests = self.repository.get_manifests_by_namespace(namespace)
                 except Exception as e:
                     _logger.error(f"Lazy installation failed: {e}")

@@ -13,14 +13,15 @@ Run with:
 All tests clean up after themselves.  The developer account created during
 the tests will be deleted via the user_service at the end of the suite.
 """
+import os
 import sys
 import time
 import unittest
 import requests
 
 BASE = "http://localhost:8069"
-SUPER_ADMIN_LOGIN = "nx_superadmin"
-SUPER_ADMIN_PASSWORD = "SuperAdmin@123"
+SUPER_ADMIN_LOGIN = os.getenv("SUPER_ADMIN_LOGIN", "nx_superadmin")
+SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "SuperAdmin@123")
 TEST_DEV_LOGIN = f"nx_test_dev_{int(time.time())}"
 
 

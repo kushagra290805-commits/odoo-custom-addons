@@ -22,19 +22,24 @@ class AIConfigurationService(models.AbstractModel):
     # =====================================================================================
     # 1. Configuration Repository (Cached)
     # =====================================================================================
-    @tools.ormcache('provider', 'key')
+    @tools.ormcache('self.env.uid', 'provider', 'key')
     def get_config(self, provider, key, default=False):
         """
         Thread-safe, process-safe read-through cache for AI configuration.
         """
+        if any(term in key.lower() for term in ('key', 'secret', 'password')):
+            self.env['nexora.provider.registry']._require_provider_admin()
         full_key = f'nexora.{provider}.{key}'
         val = self.env['ir.config_parameter'].sudo().get_param(full_key, default)
         return val
 
     def set_config(self, provider, key, value):
+        self.env['nexora.provider.registry']._require_provider_admin()
         """
         Write configuration and invalidate the specific ORM cache globally.
         """
+        if any(term in key.lower() for term in ('key', 'secret', 'password')):
+            self.env['nexora.provider.registry']._require_provider_admin()
         full_key = f'nexora.{provider}.{key}'
         old_value = self.get_config(provider, key, default=False)
         
@@ -62,13 +67,17 @@ class AIConfigurationService(models.AbstractModel):
         _logger.info(f"AIConfigurationService: Updated config {full_key}")
 
     def get_provider_credentials(self, provider):
+        self.env['nexora.provider.registry']._require_provider_admin()
+        return self._get_provider_credentials(provider)
+
+    def _get_provider_credentials(self, provider):
         """
         Fetch all necessary credentials for a provider exclusively from the Registry.
         """
         reg = self.env['nexora.provider.registry'].sudo().search([('provider_id', '=', provider)], limit=1)
         if reg:
             return {
-                'api_key': reg.api_key or '',
+                'api_key': reg._resolve_credential('api_key'),
                 'base_url': reg.base_url or ''
             }
         return {
@@ -100,6 +109,7 @@ class AIConfigurationService(models.AbstractModel):
         return False
 
     def set_active_model(self, provider, model_id):
+        self.env['nexora.provider.registry']._require_provider_admin()
         """
         Sets the default model for a provider on the Registry.
         """
@@ -152,12 +162,12 @@ class AIConfigurationService(models.AbstractModel):
         """
         errors = []
 
-        # 1. API Key check — the canonical execution credential is the
+        # 1. API Key check â€” the canonical execution credential is the
         # provider-registry api_key (AIConfigurationService.
         # get_provider_credentials); validation must judge the SAME
         # credential the runtime will actually send, not the legacy
         # nexora.<provider>.api_key config parameter.
-        credentials = self.get_provider_credentials(provider)
+        credentials = self._get_provider_credentials(provider)
         api_key = credentials.get('api_key') or ''
         if not api_key:
             errors.append({'type': 'missing_api_key', 'message': f'API key is missing for provider {provider}'})
@@ -226,6 +236,6 @@ class AIConfigurationService(models.AbstractModel):
 
         return {
             'provider': provider,
-            'status': 'healthy',
+            'status': 'configured_untested' if not latest_log else 'healthy',
             'issues': errors
         }

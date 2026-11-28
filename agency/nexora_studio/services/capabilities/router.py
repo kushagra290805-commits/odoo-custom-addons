@@ -45,8 +45,8 @@ class UniversalCapabilityRouter:
         context = self.security.inject_credentials(descriptor, context)
         
         # Canonical placeholder handler
-        if namespace.endswith('_reviewer') and descriptor.manifest.metadata.get('provider') == 'nexora':
-            result = CapabilityResult(success=True, result=[{"severity": "info", "message": "Capability Not Installed"}], logs=["Placeholder capability returned gracefully"])
+        if descriptor.manifest.metadata.get('implementation_model') == 'nexora.provider.placeholder':
+            result = CapabilityResult(success=False, result=None, logs=["Placeholder reviewer unavailable; no approval evidence."])
             self.middleware.execute_post(result, context)
             return result
         

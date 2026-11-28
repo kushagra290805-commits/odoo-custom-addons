@@ -84,16 +84,51 @@ class ProviderExecutionPolicy(models.AbstractModel):
                 result = fn(timeout)
                 self._record_success(provider_key)
 
-                # result is expected to be a dict with 'response' and 'token_usage'
-                return {
+                raw_prompt = result.get('prompt_tokens')
+                raw_completion = result.get('completion_tokens')
+                raw_total = result.get('total_tokens', result.get('token_usage'))
+
+                has_usage = (raw_prompt is not None or raw_completion is not None or raw_total is not None) and result.get('usage_source') != 'unavailable'
+                if has_usage:
+                    prompt_tokens = int(raw_prompt or 0) if raw_prompt is not None else None
+                    completion_tokens = int(raw_completion or 0) if raw_completion is not None else None
+                    if raw_total is not None:
+                        total_tokens = int(raw_total)
+                    elif prompt_tokens is not None and completion_tokens is not None:
+                        total_tokens = prompt_tokens + completion_tokens
+                    else:
+                        total_tokens = prompt_tokens or completion_tokens or 0
+                    usage_source = result.get('usage_source') or 'provider_reported'
+                else:
+                    prompt_tokens = None
+                    completion_tokens = None
+                    total_tokens = None
+                    usage_source = 'unavailable'
+
+                out = {
                     'response': result.get('response', ''),
-                    'token_usage': result.get('token_usage', 0),
+                    'token_usage': total_tokens,
+                    'prompt_tokens': prompt_tokens,
+                    'completion_tokens': completion_tokens,
+                    'total_tokens': total_tokens,
+                    'cost': float(result.get('cost', 0.0) or 0.0),
+                    'finish_reason': result.get('finish_reason'),
+                    # Opaque observed identifier only; no billing equivalence.
+                    'provider_response_id': result.get('provider_response_id'),
+                    'usage_source': usage_source,
                     'execution_time': round(time.time() - start, 3),
                     'error': None,
                     'http_status': 200,
                     'retry_count': attempt - 1,
-                    'failure_classification': None
+                    'failure_classification': None,
                 }
+                if result.get('provider'):
+                    out['provider'] = result['provider']
+                if result.get('model'):
+                    out['model'] = result['model']
+                if result.get('reported_model'):
+                    out['reported_model'] = result['reported_model']
+                return out
 
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response else 500
@@ -161,7 +196,13 @@ class ProviderExecutionPolicy(models.AbstractModel):
     def _build_error(self, exc: Exception, latency: float, retry_count: int, status: int, classification: str) -> Dict[str, Any]:
         return {
             'response': '',
-            'token_usage': 0,
+            'token_usage': None,
+            'prompt_tokens': None,
+            'completion_tokens': None,
+            'total_tokens': None,
+            'cost': 0.0,
+            'cost_source': 'untracked',
+            'usage_source': 'unavailable',
             'execution_time': latency,
             'error': str(exc),
             'http_status': status,

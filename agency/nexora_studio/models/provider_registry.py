@@ -1,4 +1,4 @@
-from odoo import models, fields, api
+from odoo import models, fields, api, exceptions
 import json
 import logging
 
@@ -81,7 +81,8 @@ class NexoraProviderRegistry(models.Model):
     
     # Connection Metadata
     base_url = fields.Char(string='Base URL')
-    api_key = fields.Char(string='API Key')
+    api_key = fields.Char(string='API Key', groups='base.group_system,nexora_studio.group_nexora_admin,nexora_studio.group_nexora_super_admin')
+    management_key = fields.Char(string='Management Key', groups='base.group_system,nexora_studio.group_nexora_admin,nexora_studio.group_nexora_super_admin', help='Control-plane management key (akm-...) with read-only scopes.')
     timeout = fields.Integer(string='Default Timeout (s)', default=60)
     retry_policy = fields.Selection([
         ('none', 'No Retry'),
@@ -203,7 +204,7 @@ class NexoraProviderRegistry(models.Model):
             elif rec.catalog_sync_status == 'never':
                 rec.lifecycle_state = 'CONFIGURED'
             elif rec.catalog_sync_status == 'syncing':
-                rec.lifecycle_state = 'HEALTHY' # assume healthy while syncing
+                rec.lifecycle_state = 'CONFIGURED'
             else:
                 _logger.warning(f"Impossible state combination for {rec.provider_id}: {rec.config_state}, {rec.connectivity_state}, {rec.auth_state}, {rec.catalog_sync_status}")
                 rec.lifecycle_state = 'DEGRADED'
@@ -217,15 +218,20 @@ class NexoraProviderRegistry(models.Model):
         return False
 
     def write(self, vals):
+        if {'api_key', 'management_key', 'base_url', 'is_active', 'default_model_id', 'default_code_model_id', 'default_reasoning_model_id'} & set(vals):
+            self._require_provider_admin()
         config_changed = self._has_configuration_changed(vals)
         
         if config_changed:
             _logger.debug(f"Configuration change detected for {self.ids}. Invalidating auth and connectivity.")
             vals['auth_state'] = 'unauthenticated'
             vals['connectivity_state'] = 'unreachable'
+            vals['health_status'] = 'configured_untested'
+            vals['last_checked'] = False
+            vals['supported_endpoints_json'] = False
             
         # Audit Trail Tracking
-        tracked_fields = ['is_active', 'base_url', 'priority_weight', 'api_key', 'compatibility_profile']
+        tracked_fields = ['is_active', 'base_url', 'priority_weight', 'api_key', 'management_key', 'default_model_id', 'default_code_model_id', 'default_reasoning_model_id', 'compatibility_profile']
         for rec in self:
             changes = []
             for f in tracked_fields:
@@ -233,12 +239,12 @@ class NexoraProviderRegistry(models.Model):
                     old_val = getattr(rec, f)
                     new_val = vals[f]
                     if old_val != new_val:
-                        if f == 'api_key':
-                            changes.append(f"Updated API Key (Value Masked)")
+                        if f in ('api_key', 'management_key'):
+                            changes.append(f"Updated credential (Value Masked)")
                         else:
                             changes.append(f"Changed {f} from '{old_val}' to '{new_val}'")
             if changes:
-                self.env['nexora.provider.audit.log'].create({
+                self.env['nexora.provider.audit.log'].sudo().create({
                     'provider_id': rec.id,
                     'action': 'Configuration Update',
                     'details': "\\n".join(changes)
@@ -260,3 +266,131 @@ class NexoraProviderRegistry(models.Model):
 
         return res
 
+    @api.model
+    def get_active_provider_id(self):
+        """Return the canonical active AI provider ID from system parameter or prioritized registry."""
+        provider_id = self.env['ir.config_parameter'].sudo().get_param('nexora.active_ai_provider')
+        if provider_id:
+            reg = self.search([('provider_id', '=', provider_id), ('is_active', '=', True)], limit=1)
+            if reg:
+                return reg.provider_id
+        # Fall back to configured healthy/active provider
+        healthy_reg = self.search([
+            ('category', '=', 'ai'), 
+            ('is_active', '=', True), 
+            ('lifecycle_state', 'in', ['HEALTHY', 'CONFIGURED'])
+        ], order='priority_weight desc, id desc', limit=1)
+        if healthy_reg:
+            return healthy_reg.provider_id
+        any_active = self.search([('category', '=', 'ai'), ('is_active', '=', True)], order='priority_weight desc, id desc', limit=1)
+        return any_active.provider_id if any_active else 'ai_credits'
+
+    @api.model
+    def set_active_provider_id(self, provider_id):
+        self._require_provider_admin()
+        """Set the canonical active AI provider in system parameter."""
+        reg = self.search([('provider_id', '=', provider_id)], limit=1)
+        if not reg:
+            return False
+        self.env['ir.config_parameter'].sudo().set_param('nexora.active_ai_provider', provider_id)
+        return True
+
+
+    def _require_provider_admin(self):
+        if not (self.env.su or self.env.user.has_group('base.group_system') or
+                self.env.user.has_group('nexora_studio.group_nexora_admin') or
+                self.env.user.has_group('nexora_studio.group_nexora_super_admin')):
+            raise exceptions.AccessError('Provider administrator access required')
+
+    def _console_actor(self, actor_uid):
+        self._require_provider_admin()
+        if not isinstance(actor_uid, int) or isinstance(actor_uid, bool):
+            raise exceptions.AccessError('Administrator identity required')
+        actor = self.env['res.users'].sudo().browse(actor_uid).exists()
+        if not actor or actor.get_nexora_role(actor.id) not in ('admin', 'super_admin'):
+            raise exceptions.AccessError('Provider administrator access required')
+        return actor
+
+    def resolve_management_credential(self):
+        self._require_provider_admin()
+        return self._resolve_credential('management_key')
+
+    def resolve_inference_credential(self):
+        self._require_provider_admin()
+        return self._resolve_credential('api_key')
+
+    def _resolve_credential(self, field):
+        self.ensure_one()
+        value = self.sudo()[field] or ''
+        if value.startswith('fernet:'):
+            from ..services.connector.credentials.odoo_secrets_provider import _get_fernet
+            return _get_fernet().decrypt(value[7:].encode()).decode()
+        return value
+
+    def configure_from_console(self, data, actor_uid):
+        actor = self._console_actor(actor_uid)
+        self.ensure_one()
+        if self.category != 'ai':
+            raise exceptions.ValidationError('Only AI providers can be configured here')
+        allowed = {'api_key', 'management_key', 'clear_api_key', 'clear_management_key',
+                   'base_url', 'is_active', 'default_model', 'executor_model', 'supervisor_model'}
+        if set(data) - allowed:
+            raise exceptions.ValidationError('Unsupported configuration field')
+        vals = {}
+        for field in ('api_key', 'management_key'):
+            value = data.get(field, '')
+            if not isinstance(value, str) or len(value) > 4096 or any(c.isspace() for c in value.strip()):
+                raise exceptions.ValidationError('Invalid credential format')
+            value = value.strip()
+            if data.get('clear_' + field):
+                if value:
+                    raise exceptions.ValidationError('Cannot replace and clear the same credential')
+                vals[field] = False
+            elif value:
+                if field == 'api_key' and self.provider_id == 'ai_credits' and not value.startswith('sk-'):
+                    raise exceptions.ValidationError('AICredits inference credential must start with sk-')
+                if field == 'management_key':
+                    if self.provider_id != 'ai_credits' or not value.startswith('akm-'):
+                        raise exceptions.ValidationError('AICredits management credential must start with akm-')
+                from ..services.connector.credentials.odoo_secrets_provider import _get_fernet
+                value = 'fernet:' + _get_fernet().encrypt(value.encode()).decode()
+                vals[field] = value
+        for key, field in (('default_model', 'default_model_id'), ('executor_model', 'default_code_model_id'),
+                           ('supervisor_model', 'default_reasoning_model_id')):
+            if key in data:
+                model = self.env['nexora.ai_model_catalog'].search([
+                    ('provider', '=', self.provider_id), ('model_id', '=', data[key]), ('status', '=', 'active')], limit=1)
+                if not model:
+                    raise exceptions.ValidationError('Model must be active in this provider catalog')
+                vals[field] = model.id
+        if 'base_url' in data:
+            # Credential-bearing diagnostics must never target an operator-supplied host.
+            urls = {'ai_credits': 'https://api.aicredits.in/v1', 'openrouter': 'https://openrouter.ai/api/v1',
+                    'replicate': 'https://api.replicate.com/v1'}
+            if data['base_url'].rstrip('/') != urls.get(self.provider_id):
+                raise exceptions.ValidationError('Use the official provider API URL')
+            vals['base_url'] = data['base_url'].rstrip('/')
+        if 'is_active' in data:
+            if not isinstance(data['is_active'], bool):
+                raise exceptions.ValidationError('Enabled must be boolean')
+            vals['is_active'] = data['is_active']
+        self.write(vals)
+        self.env['nexora.provider.audit.log'].sudo().create({
+            'provider_id': self.id, 'user_id': actor.id, 'action': 'Console configuration update',
+            'details': json.dumps({'fields': sorted(data), 'credentials': 'values omitted'})})
+        return True
+
+    def record_console_check(self, result, actor_uid):
+        actor = self._console_actor(actor_uid)
+        self.ensure_one()
+        states = {'not_configured', 'healthy_tested_operation', 'authentication_failure', 'permission_failure',
+                  'unsupported_capability', 'rate_limited', 'provider_unavailable', 'unknown_stale'}
+        if result.get('health_state') not in states:
+            raise exceptions.ValidationError('Invalid health result')
+        self.write({'health_status': result['health_state'], 'last_checked': fields.Datetime.now(),
+                    'supported_endpoints_json': json.dumps({k: result.get(k) for k in
+                        ('tested_operation', 'error', 'observed_capabilities')})})
+        self.env['nexora.provider.audit.log'].sudo().create({
+            'provider_id': self.id, 'user_id': actor.id, 'action': 'Console read-only check',
+            'details': result['health_state']})
+        return True

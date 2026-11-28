@@ -7,6 +7,7 @@ from odoo.addons.nexora_studio.models.generation_stage_result import GenerationS
 # pyrefly: ignore [missing-import]
 from odoo.addons.nexora_studio.models.runtime_event_constants import RuntimeEvents
 # type: ignore
+from .json_utils import extract_and_parse_json_object, update_job_execution_metadata
 
 _logger = logging.getLogger(__name__)
 
@@ -53,15 +54,16 @@ class StagePlannerExecution(models.AbstractModel):
         # Fetch capabilities
         capabilities = self.env['nexora.runtime_capability'].sudo().search_read([], ['name', 'runtime_type', 'provider'])
 
-        prompt = (
+        base_prompt = (
             "You are an expert technical project manager. Based on the Blueprint, create a precise Execution Plan "
             "represented as a list of Stages and Tasks.\n"
             f"Blueprint Summary: {json.dumps(blueprint_summary)}\n"
             f"Available Capabilities: {json.dumps(capabilities)}\n\n"
             "Constraints:\n"
-            "1. Sequence must be logical (Setup -> Config -> UI -> API).\n"
+            "1. Sequence must be logical (Setup -> Config -> UI -> API) with 3 to 5 stages and 2 to 4 tasks per stage.\n"
             "2. Each Task MUST define a required_capability from the list (use runtime_type).\n"
-            "3. Return ONLY valid JSON matching this schema:\n"
+            "3. Keep task 'objective' concise (max 1 sentence) and 'inputs'/'outputs' compact (short strings or max 2 keys) to prevent token truncation.\n"
+            "4. Return ONLY valid, complete JSON matching this schema (no markdown code fences or prose):\n"
             "{\n"
             "  \"stages\": [\n"
             "    {\n"
@@ -82,30 +84,92 @@ class StagePlannerExecution(models.AbstractModel):
         )
 
         provider_manager = self.env['nexora.ai_provider_manager']
-        response = provider_manager.route_request(
-            'planner_execution', prompt,
-            parameters={'temperature': 0.1, 'json_mode': True}
-        )
+        max_json_retries = 1
+        plan_data = None
+        parse_err = None
+        failure_category = None
+        response = {}
 
-        if response.get('error'):
+        for retry_idx in range(max_json_retries + 1):
+            prompt = base_prompt
+            if retry_idx > 0:
+                prompt = (
+                    f"{base_prompt}\n\n"
+                    f"IMPORTANT RETRY INSTRUCTION: Your previous response failed validation ({parse_err}). "
+                    "Keep stages and tasks concise (max 4 stages, max 3 tasks per stage, 1-line objectives) and return ONLY valid, complete JSON with all brackets/braces properly closed."
+                )
+
+            response = provider_manager.route_request(
+                'planner_execution', prompt,
+                parameters={
+                    'temperature': 0.1,
+                    'max_tokens': 8192,
+                    'json_mode': True,
+                    'job_id': getattr(job, 'id', 0) or 0,
+                    'builder_session_id': getattr(session, 'id', 0) or 0,
+                    'execution_role': 'executor',
+                }
+            )
+
+            if response.get('error'):
+                update_job_execution_metadata(
+                    job, 'planner_execution', response,
+                    failure_category=response.get('failure_classification') or 'provider_error',
+                    stage_retries=retry_idx,
+                    execution_role='executor',
+                )
+                self.env['nexora.runtime_event'].sudo().create({
+                    'builder_session_id': session.id,
+                    'runtime_type': 'ai',
+                    'event_type': RuntimeEvents.PLANNER_FAILED,
+                    'message': f"Execution plan generation failed: {response['error']}",
+                })
+                return GenerationStageResult(GenerationStageResult.FAILURE, response['error'])
+
+            plan_data, parse_err, failure_category = extract_and_parse_json_object(
+                response.get('response') or '',
+                required_keys=['stages'],
+                non_empty_list_keys=['stages'],
+                finish_reason=response.get('finish_reason'),
+            )
+            if plan_data is not None:
+                # Validate each stage item is a dict with tasks list
+                stages_list = plan_data.get('stages', [])
+                if not all(isinstance(s, dict) and isinstance(s.get('tasks'), list) for s in stages_list):
+                    plan_data = None
+                    parse_err = "Schema validation failed: each stage in 'stages' must be an object containing a 'tasks' list"
+                    failure_category = 'schema_validation_error'
+                else:
+                    update_job_execution_metadata(
+                        job, 'planner_execution', response,
+                        failure_category=None,
+                        stage_retries=retry_idx,
+                        execution_role='executor',
+                    )
+                    break
+
+            _logger.warning(
+                "StagePlannerExecution JSON parse/validation failed (attempt %s/%s): %s",
+                retry_idx + 1, max_json_retries + 1, parse_err
+            )
+
+        if plan_data is None:
+            update_job_execution_metadata(
+                job, 'planner_execution', response,
+                failure_category=failure_category or 'malformed_json',
+                stage_retries=max_json_retries,
+                execution_role='executor',
+            )
             self.env['nexora.runtime_event'].sudo().create({
                 'builder_session_id': session.id,
                 'runtime_type': 'ai',
                 'event_type': RuntimeEvents.PLANNER_FAILED,
-                'message': f"Execution plan generation failed: {response['error']}",
+                'message': f"Execution plan JSON validation failed [{failure_category}]: {parse_err}",
             })
-            return GenerationStageResult(GenerationStageResult.FAILURE, response['error'])
-
-        try:
-            raw_response = response['response']
-            if raw_response.startswith('```json'):
-                raw_response = raw_response[7:-3]
-            elif raw_response.startswith('```'):
-                raw_response = raw_response[3:-3]
-            
-            plan_data = json.loads(raw_response)
-        except json.JSONDecodeError as e:
-            return GenerationStageResult(GenerationStageResult.FAILURE, f"Invalid JSON returned: {str(e)}")
+            return GenerationStageResult(
+                GenerationStageResult.FAILURE,
+                f"Execution plan JSON validation failed [{failure_category}]: {parse_err}"
+            )
 
         # Create Execution Plan Model
         plan = self.env['nexora.execution_plan'].sudo().create({
@@ -179,7 +243,7 @@ class StagePlannerExecution(models.AbstractModel):
                         'tasks': []
                     }
                     for t in s.task_ids:
-                        deps = self.env['nexora.plan_dependency'].search([('task_id', '=', t.id)])
+                        deps = self.env['nexora.plan_dependency'].sudo().search([('task_id', '=', t.id)])
                         stage_dict['tasks'].append({
                             'name': t.name,
                             'objective': t.objective,

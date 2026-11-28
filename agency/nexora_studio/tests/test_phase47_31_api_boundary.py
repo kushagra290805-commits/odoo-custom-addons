@@ -45,6 +45,11 @@ class _FakeServerProxy:
     def authenticate(self, db, login, password, ctx):
         return 2 if (login, password) == ('admin', 'secret') else False
 
+    def execute_kw(self, db, uid, password, model, method, args=None, kwargs=None):
+        if model == 'res.users' and method == 'get_nexora_role':
+            return 'admin'
+        return True
+
 
 _auth_patch = patch.object(xmlrpc.client, 'ServerProxy', _FakeServerProxy,
                            create=True)

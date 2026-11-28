@@ -74,10 +74,16 @@ class WebsiteGenerationPipeline:
             GenerationState.COMPONENTS_RANKED: (ComponentIntelligenceEngine(orchestrator), GenerationState.COMPONENTS_ENRICHED),
             GenerationState.COMPONENTS_ENRICHED: (ThemeEngine(orchestrator), GenerationState.DESIGN_COMPLETED),
             GenerationState.DESIGN_COMPLETED: (TemplateResolutionEngine(orchestrator), GenerationState.TEMPLATE_RESOLVED),
-            GenerationState.TEMPLATE_RESOLVED: (DesignOrchestrationEngine(orchestrator), GenerationState.DESIGN_ORCHESTRATED),
-            GenerationState.DESIGN_ORCHESTRATED: (AssetEngine(orchestrator), GenerationState.ASSETS_GENERATED),
+            GenerationState.TEMPLATE_RESOLVED: (AssetEngine(orchestrator), GenerationState.ASSETS_GENERATED),
             GenerationState.ASSETS_GENERATED: (ContentEngine(orchestrator), GenerationState.CONTENT_GENERATED),
-            GenerationState.CONTENT_GENERATED: (WorkspaceGeneratorEngine(orchestrator), GenerationState.WORKSPACE_PREPARED),
+            # Optimization changes canonical assets/content/dependencies. Finish
+            # it before renderer synthesis (which can embed asset URLs),
+            # snapshot/scaffold materialization and code generation, so build,
+            # browser and Supervisor evidence share one artifact. Neither the
+            # asset nor content engine consumes artifact.design.
+            GenerationState.CONTENT_GENERATED: (OptimizationEngine(orchestrator), GenerationState.OPTIMIZATION_COMPLETED),
+            GenerationState.OPTIMIZATION_COMPLETED: (DesignOrchestrationEngine(orchestrator), GenerationState.DESIGN_ORCHESTRATED),
+            GenerationState.DESIGN_ORCHESTRATED: (WorkspaceGeneratorEngine(orchestrator), GenerationState.WORKSPACE_PREPARED),
             GenerationState.WORKSPACE_PREPARED: (CodeGenerationEngine(orchestrator), GenerationState.CODE_GENERATION_COMPLETED),
             GenerationState.CODE_GENERATION_COMPLETED: (ReviewEngine(orchestrator), GenerationState.REVIEW_COMPLETED),
             GenerationState.REVIEW_COMPLETED: (ValidationEngine(orchestrator), GenerationState.VALIDATION_COMPLETED),
@@ -85,8 +91,7 @@ class WebsiteGenerationPipeline:
             # Phase 47.13 (U9.4): browser validation runs AFTER preview health,
             # owned by the SAME ValidationEngine (browser phase) — never before
             # preview, never through a second validator.
-            GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.BROWSER_VALIDATED),
-            GenerationState.BROWSER_VALIDATED: (OptimizationEngine(orchestrator), GenerationState.DEPLOYMENT_READY),
+            GenerationState.PREVIEW_READY: (ValidationEngine(orchestrator, phase='browser'), GenerationState.DEPLOYMENT_READY),
         }
 
     def run(self, context: GenerationContext, runtime: 'GenerationRuntime' = None) -> GenerationContext:
@@ -222,7 +227,9 @@ class WebsiteGenerationPipeline:
         new_meta["total_generation_time_ms"] = round(pipeline_duration * 1000, 2)
         
         # If we reached the end of the registry, we are essentially COMPLETED
-        if context.state == GenerationState.DEPLOYMENT_READY:
+        # An old process-local BROWSER_VALIDATED checkpoint already completed
+        # the browser stage. Never run a changing optimizer on its evidence.
+        if context.state in (GenerationState.DEPLOYMENT_READY, GenerationState.BROWSER_VALIDATED):
              context = context.evolve(state=GenerationState.COMPLETED, metadata=new_meta)
         else:
              context = context.evolve(metadata=new_meta)

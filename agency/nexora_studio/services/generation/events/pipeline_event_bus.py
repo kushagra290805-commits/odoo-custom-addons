@@ -1,5 +1,6 @@
 import logging
 import traceback
+from dataclasses import replace
 from typing import List, Tuple, Any
 from odoo.addons.nexora_studio.services.generation.events.events import PipelineEvent
 from odoo.addons.nexora_studio.services.generation.events.subscribers.base_subscriber import PipelineEventSubscriber
@@ -14,6 +15,29 @@ class PipelineEventBus:
     def __init__(self):
         # List of tuples: (priority, subscriber)
         self._subscribers: List[Tuple[int, PipelineEventSubscriber]] = []
+        self._deferred_completion = None
+
+    def defer_completion(self) -> None:
+        """Gate terminal projections until the canonical save owner succeeds.
+
+        Three event-type slots replace earlier correction observations. This
+        is a process-local completion gate, not durable replay.
+        """
+        self._deferred_completion = {}
+
+    def discard_completion(self) -> None:
+        self._deferred_completion = None
+
+    def release_completion(self, canonical_version_id) -> None:
+        """Release transaction-local success; do not claim durable commit."""
+        pending = self._deferred_completion or {}
+        self._deferred_completion = None
+        for event in pending.values():
+            self.publish(replace(event, metadata={**event.metadata,
+                'canonical_version_id': canonical_version_id,
+                'canonical_persistence': 'transaction_local',
+                'business_commit_confirmed': False,
+            }))
         
     def subscribe(self, subscriber: PipelineEventSubscriber, priority: int = 50) -> None:
         """Register a subscriber with a priority (lower number = executes first)."""
@@ -33,6 +57,15 @@ class PipelineEventBus:
         Synchronously dispatch an event to all subscribers based on priority.
         Failure of any subscriber is trapped and logged, and will NOT interrupt pipeline execution.
         """
+        if self._deferred_completion is not None:
+            if event.event_type == 'GenerationFailed':
+                self._deferred_completion.clear()
+            terminal = (event.event_type == 'GenerationCompleted' or
+                (event.event_type in ('StateTransitionStarted', 'StateTransitionCompleted') and
+                 (event.next_state or event.current_state) in ('DEPLOYMENT_READY', 'COMPLETED')))
+            if terminal:
+                self._deferred_completion[event.event_type] = event
+                return
         _logger.debug(f"EventBus: Publishing {event.event_type} [{event.correlation_id}]")
         
         for priority, subscriber in self._subscribers:

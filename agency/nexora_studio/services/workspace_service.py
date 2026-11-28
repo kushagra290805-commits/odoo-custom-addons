@@ -235,16 +235,18 @@ class WorkspaceService(models.AbstractModel):
 
     @api.model
     def get_workspace_health(self, workspace):
-        try:
-            root_path = self._get_workspace_root()
-        except ValidationError:
-            return 'missing'
-
-        slug = workspace.workspace_slug or workspace.workspace_uuid
-        workspace_path = root_path / slug
+        if workspace.workspace_path:
+            workspace_path = Path(workspace.workspace_path)
+        else:
+            try:
+                workspace_path = self._get_workspace_root() / (workspace.workspace_slug or workspace.workspace_uuid)
+            except ValidationError:
+                return 'missing'
 
         if not workspace_path.exists() or not workspace_path.is_dir():
             return 'missing'
+        if (workspace_path / 'package.json').is_file() or (workspace_path / 'index.html').is_file():
+            return 'valid'
 
         required_dirs = ['workspace', 'cache', 'config', 'logs', 'temp']
         missing_dirs = [d for d in required_dirs if not (workspace_path / d).exists()]
@@ -334,6 +336,10 @@ class WorkspaceService(models.AbstractModel):
     @api.model
     def get_project_directory(self, runtime):
         root = self._validate_and_get_root(runtime)
+        # Generated workspaces materialize at their managed root. Keep the
+        # existing nested IDE layout for older, non-materialized workspaces.
+        if (root / 'package.json').is_file() or (root / 'index.html').is_file():
+            return str(root)
         project_dir = root / 'workspace'
         if not project_dir.exists():
             raise ValidationError(_("Project directory 'workspace' does not exist in workspace root."))

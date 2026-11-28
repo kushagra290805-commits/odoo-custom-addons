@@ -311,12 +311,16 @@ class PreviewService(models.AbstractModel):
             ('runtime_type', '=', 'workspace')
         ], limit=1)
         if not workspace_runtime:
-            raise ValidationError(_("Workspace runtime not found for this session."))
-            
-        ws_service = self.env['nexora.workspace_service']
-        project_dir = ws_service.get_project_directory(workspace_runtime)
-        logs_dir = ws_service.get_logs_directory(workspace_runtime)
-        temp_dir = ws_service.get_temp_directory(workspace_runtime)
+            if session.workspace_id and session.workspace_id.workspace_path:
+                project_dir = session.workspace_id.workspace_path
+                logs_dir, temp_dir = self._preview_workspace_dirs(project_dir)
+            else:
+                raise ValidationError(_("Workspace runtime not found for this session."))
+        else:
+            ws_service = self.env['nexora.workspace_service']
+            project_dir = ws_service.get_project_directory(workspace_runtime)
+            logs_dir = ws_service.get_logs_directory(workspace_runtime)
+            temp_dir = ws_service.get_temp_directory(workspace_runtime)
         
         preview_rt = self._get_or_create_preview_runtime(runtime)
         
@@ -347,6 +351,10 @@ class PreviewService(models.AbstractModel):
             'last_activity': now,
             'last_health_check': now
         })
+        readiness = self._wait_preview_ready(launcher, preview_rt, url)
+        if not readiness.get('ready'):
+            launcher.stop(preview_rt)
+            raise ValidationError(_('Preview process did not become ready.'))
         
         runtime.write({
             'status': 'running',
@@ -357,6 +365,11 @@ class PreviewService(models.AbstractModel):
             'started_at': now,
             'last_activity': now
         })
+        if session:
+            try:
+                self.env['nexora.builder_session_service']._update_session_health_and_state(session)
+            except Exception:
+                pass
 
     @api.model
     def stop_preview(self, runtime):
@@ -406,6 +419,12 @@ class PreviewService(models.AbstractModel):
         
         # 5. Ensure check_health() reports critical after shutdown
         self.check_health(runtime)
+        session = runtime.builder_session_id
+        if session:
+            try:
+                self.env['nexora.builder_session_service']._update_session_health_and_state(session)
+            except Exception:
+                pass
 
     @api.model
     def restart_preview(self, runtime):
@@ -712,6 +731,12 @@ class PreviewService(models.AbstractModel):
 
         health = self.check_health(runtime)
         runtime.write({'status': 'running', 'health': health})
+        session = runtime.builder_session_id
+        if session:
+            try:
+                self.env['nexora.builder_session_service']._update_session_health_and_state(session)
+            except Exception:
+                pass
         if health != 'healthy':
             result['status'] = 'failed'
             result['health'] = health

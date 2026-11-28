@@ -50,7 +50,7 @@ class BaseAIAdapter(models.AbstractModel):
     def resolve_provider_input(self, reg=None, credentials=None) -> ProviderInput:
         if reg:
             return ProviderInput(
-                api_key=getattr(reg, 'api_key', '') or '',
+                api_key=reg._resolve_credential('api_key'),
                 base_url=getattr(reg, 'base_url', '') or '',
                 timeout=getattr(reg, 'timeout', 10) or 10,
                 provider_id=getattr(reg, 'provider_id', '') or '',

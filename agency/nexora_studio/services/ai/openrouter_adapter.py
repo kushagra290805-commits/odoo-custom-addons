@@ -137,7 +137,7 @@ class OpenRouterAdapter(models.AbstractModel):
         if not key:
             return {
                 'provider': 'openrouter', 'model': '', 'prompt': '',
-                'response': '', 'token_usage': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0,
+                'response': '', 'token_usage': None, 'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None, 'usage_source': 'unavailable',
                 'execution_time': 0, 'error': (
                     'OpenRouter API key not configured. '
                     'Set it via Settings -> AI Configuration.'
@@ -148,7 +148,7 @@ class OpenRouterAdapter(models.AbstractModel):
         if not model:
             return {
                 'provider': 'openrouter', 'model': '', 'prompt': '',
-                'response': '', 'token_usage': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0,
+                'response': '', 'token_usage': None, 'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None, 'usage_source': 'unavailable',
                 'execution_time': 0, 'error': 'No model specified for execution.',
             }
         req_timeout = timeout if timeout is not None else 120
@@ -182,18 +182,45 @@ class OpenRouterAdapter(models.AbstractModel):
         r.raise_for_status()
         
         data = r.json()
-        choice = data.get('choices', [{}])[0]
-        usage = data.get('usage', {})
-        
+        choice = data.get('choices', [{}])[0] if data.get('choices') else {}
+        usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
+
+        raw_prompt = usage.get('prompt_tokens') if usage.get('prompt_tokens') is not None else usage.get('input_tokens')
+        raw_completion = usage.get('completion_tokens') if usage.get('completion_tokens') is not None else usage.get('output_tokens')
+        raw_total = usage.get('total_tokens')
+
+        has_usage = bool(usage) and (raw_prompt is not None or raw_completion is not None or raw_total is not None)
+        if has_usage:
+            prompt_tokens = int(raw_prompt or 0) if raw_prompt is not None else None
+            completion_tokens = int(raw_completion or 0) if raw_completion is not None else None
+            if raw_total is not None:
+                total_tokens = int(raw_total)
+            elif prompt_tokens is not None and completion_tokens is not None:
+                total_tokens = prompt_tokens + completion_tokens
+            else:
+                total_tokens = None
+            usage_source = 'provider_reported'
+        else:
+            prompt_tokens = None
+            completion_tokens = None
+            total_tokens = None
+            usage_source = 'unavailable'
+
+        reported_model = data.get('model') or None
+
         return {
             'provider': 'openrouter',
             'model': model,
+            'reported_model': reported_model,
+            'provider_response_id': data.get('id'),
             'prompt': prompt_text,
             'response': choice.get('message', {}).get('content', ''),
-            'token_usage': usage.get('total_tokens', 0),
-            'prompt_tokens': usage.get('prompt_tokens', 0),
-            'completion_tokens': usage.get('completion_tokens', 0),
-            'total_tokens': usage.get('total_tokens', 0),
-            'cost': usage.get('cost', 0),
+            'finish_reason': choice.get('finish_reason'),
+            'token_usage': total_tokens,
+            'prompt_tokens': prompt_tokens,
+            'completion_tokens': completion_tokens,
+            'total_tokens': total_tokens,
+            'cost': float(usage.get('cost') or 0.0),
+            'usage_source': usage_source,
             'error': None,
         }

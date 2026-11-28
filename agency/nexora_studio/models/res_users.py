@@ -20,6 +20,36 @@ class ResUsers(models.Model):
         
         return super(ResUsers, self).write(vals)
 
+    @api.model
+    def get_nexora_role(self, user_id):
+        user = self.sudo().browse(user_id)
+        if not user.exists():
+            return 'none'
+        from odoo.addons.nexora_studio.security.permission_registry import get_user_primary_role
+        return get_user_primary_role(user)
+
+    @api.model
+    def get_nexora_user_auth_context(self, user_id):
+        """Return canonical auth context for JWT issuance.
+        
+        Returns dict with:
+        - role: primary role ('super_admin', 'admin', 'developer', 'viewer', 'client', 'none')
+        - partner_id: partner ID integer if exists, else None
+        - partner_name: partner display name if exists, else None
+        """
+        user = self.sudo().browse(user_id)
+        if not user.exists():
+            return {'role': 'none', 'partner_id': None, 'partner_name': None}
+        from odoo.addons.nexora_studio.security.permission_registry import get_user_primary_role
+        role = get_user_primary_role(user)
+        partner_id = user.partner_id.id if user.partner_id else None
+        partner_name = user.partner_id.name if user.partner_id else None
+        return {
+            'role': role,
+            'partner_id': partner_id,
+            'partner_name': partner_name,
+        }
+
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:

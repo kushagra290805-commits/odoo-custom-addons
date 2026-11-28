@@ -16,9 +16,9 @@
         <field name="name">nexora.provider.registry.form</field>
         <field name="model">nexora.provider.registry</field>
         <field name="arch" type="xml">
-            <form string="Provider Configuration">
+            <form string="Provider Configuration — managed in Nexora Console" edit="false" create="false" delete="false">
                 <header>
-                    <button name="%(action_test_connection)d" type="action" string="Test Connection" class="oe_highlight"/>
+                    <div>Manage credentials, routing and checks in Nexora Console</div>
                     <field name="lifecycle_state" widget="statusbar" statusbar_visible="UNCONFIGURED,CONFIGURED,VALIDATING,HEALTHY,DEGRADED,UNAVAILABLE,DISABLED"/>
                 </header>
                 <sheet>
@@ -151,14 +151,14 @@
         <field name="name">nexora.provider.registry.tree</field>
         <field name="model">nexora.provider.registry</field>
         <field name="arch" type="xml">
-            <list string="AI Providers">
+            <list string="AI Providers" edit="false" create="false" delete="false">
                 <field name="name"/>
                 <field name="default_model_id"/>
                 <field name="catalog_model_count" string="Available Models"/>
                 <field name="lifecycle_state" string="Health"/>
                 <field name="catalog_last_sync" string="Last Sync"/>
                 <field name="catalog_sync_status" string="Catalog Status" widget="badge" decoration-success="catalog_sync_status == 'success'" decoration-danger="catalog_sync_status == 'failed'" decoration-warning="catalog_sync_status == 'stale'"/>
-                <field name="is_active" widget="boolean_toggle"/>
+                <field name="is_active" readonly="1"/>
             </list>
         </field>
     </record>

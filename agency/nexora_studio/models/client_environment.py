@@ -39,14 +39,25 @@ class ClientEnvironment(models.Model):
     module_provisioning_error = fields.Text(string='Module Provisioning Error')
 
     # ── Phase 47.35: client API authentication credential ────────────────────
-    # ONE active client API token per environment. The PLAINTEXT token is
-    # returned exactly once at issuance (control-plane action); only a
-    # SHA-256 hash is stored. The token — never a db_name or environment
+    # ONE active client API token per environment. A SHA-256 hash authenticates
+    # client requests. New explicit issuance also saves an encrypted copy for
+    # backend-only preview handoff; existing hash-only credentials are retained.
+    # The token — never a db_name or environment
     # id — is the sole client-side resolution key.
     client_api_token_hash = fields.Char(string='Client API Token (SHA-256)')
+    # Recoverable only inside the existing server-side runtime handoff. The
+    # client API continues to authenticate against the one-way token hash.
+    encrypted_client_api_token = fields.Text(string='Encrypted Client API Token', copy=False, groups='base.group_system,nexora_studio.group_nexora_admin,nexora_studio.group_nexora_super_admin')
+    client_api_secret_configured = fields.Boolean(
+        compute='_compute_client_api_secret_configured', string='Client API Secret Configured')
     client_api_token_issued_at = fields.Datetime(string='Client API Token Issued At')
     client_api_token_expires_at = fields.Datetime(string='Client API Token Expires At')
     client_api_token_active = fields.Boolean(string='Client API Token Active', default=False)
+
+    @api.depends('encrypted_client_api_token')
+    def _compute_client_api_secret_configured(self):
+        for record in self:
+            record.client_api_secret_configured = bool(record.sudo().encrypted_client_api_token)
 
     _sql_constraints = [
         ('db_name_uniq', 'unique(db_name)', 'Database name must be unique.'),
@@ -66,6 +77,52 @@ class ClientEnvironment(models.Model):
                     _('Database name %s is reserved for the agency database '
                       'and cannot be used for a client environment.') % rec.db_name
                 )
+    def write(self, vals):
+        old_statuses = {rec.id: rec.status for rec in self} if 'status' in vals else {}
+        old_mod_states = {rec.id: rec.module_provisioning_state for rec in self} if 'module_provisioning_state' in vals else {}
+        
+        res = super().write(vals)
+        
+        if 'status' in vals:
+            for rec in self:
+                if vals['status'] == old_statuses.get(rec.id):
+                    continue
+                event_type = None
+                if vals['status'] == 'provisioning':
+                    event_type = 'environment.provisioning.started'
+                elif vals['status'] == 'ready':
+                    event_type = 'environment.provisioning.completed'
+                elif vals['status'] == 'failed':
+                    event_type = 'environment.provisioning.failed'
+                
+                if event_type:
+                    self.env['nexora.runtime_event'].create({
+                        'project_id': rec.project_id.id,
+                        'client_environment_id': rec.id,
+                        'runtime_type': 'environment',
+                        'event_type': event_type,
+                        'message': f"Environment {vals['status']}"
+                    })
+
+        if 'module_provisioning_state' in vals:
+            for rec in self:
+                if vals['module_provisioning_state'] == old_mod_states.get(rec.id):
+                    continue
+                event_type = None
+                if vals['module_provisioning_state'] == 'provisioned':
+                    event_type = 'environment.module.completed'
+                elif vals['module_provisioning_state'] in ('failed', 'partial'):
+                    event_type = 'environment.module.failed'
+                
+                if event_type:
+                    self.env['nexora.runtime_event'].create({
+                        'project_id': rec.project_id.id,
+                        'client_environment_id': rec.id,
+                        'runtime_type': 'environment',
+                        'event_type': event_type,
+                        'message': f"Module provisioning {vals['module_provisioning_state']}"
+                    })
+        return res
 
     def action_provision(self):
         self.ensure_one()
