@@ -780,7 +780,11 @@ class BuilderSessionService(models.AbstractModel):
             raw_requirements = self._resolve_session_requirements(session, requirements)
             context_id = str(session.session_uuid)
             
-            result_context = coordinator.start_generation(raw_requirements, session, context_id, mode=mode)
+            from odoo.addons.nexora_studio.services.generation.core.generated_review_handoff import generation_review_capture, generated_build_pair
+            # The marker is an Odoo-owned canary decision, not a request parameter.
+            review_gate = getattr(session, '_frontend_canary_enabled', None)
+            with generation_review_capture(session, bool(mode != 'MUTATION' and review_gate and review_gate())) as review_capture:
+                result_context = coordinator.start_generation(raw_requirements, session, context_id, mode=mode)
 
             if result_context and result_context.state.name == "COMPLETED":
                 if mode != 'MUTATION' and result_context.metadata.get('supervisor_accepted') is not True:
@@ -821,6 +825,17 @@ class BuilderSessionService(models.AbstractModel):
                                 theme_dict['depth_level'] = vd.get('depth_level')
 
                         from dataclasses import asdict
+                        review_kwargs = {}
+                        if review_capture is not None:
+                            from .generation.core.review_diagnostics import artifact_identity
+                            artifact = result_context.artifact
+                            browser = artifact.validation.browser_validation or {}
+                            final = artifact.validation.final_acceptance or {}
+                            review_kwargs['frontend_build'] = generated_build_pair(
+                                review_capture, artifact_identity=artifact_identity(artifact),
+                                rendered_files_identity=artifact.generation_metadata.get('rendered_files_identity'),
+                                browser=browser, final=final)
+                            review_kwargs['require_frontend_build'] = True
                         new_version = self._persist_canonical_version(session, {
                             'name': f"Generation {session.generation_attempts}",
                             'session_id': session.id,
@@ -830,9 +845,10 @@ class BuilderSessionService(models.AbstractModel):
                             'theme_data': json.dumps(theme_dict) if theme_dict else '{}',
                             'content_data': json.dumps(asdict(result_context.artifact.content)),
                             'assets_data': json.dumps(asdict(result_context.artifact.assets)),
-                            'approval_status': 'approved',
-                            'change_summary': json.dumps({'review':result_context.metadata.get('supervisor_review',{})})
-                        })
+                            'approval_status': 'pending' if review_kwargs else 'approved',
+                            'change_summary': json.dumps({'review': {}} if review_kwargs else
+                                                         {'review':result_context.metadata.get('supervisor_review',{})})
+                        }, **review_kwargs)
                         _logger.info("Phase 50A: Saved canonical component identity to BuilderWorkspaceVersion %s", new_version.id)
                     except (psycopg2.Error, _CanonicalArtifactSaveError):
                         raise
@@ -862,6 +878,8 @@ class BuilderSessionService(models.AbstractModel):
                 completion_reason = ('Workspace materialization completed; no inference or Supervisor review performed.'
                                      if mode == 'MUTATION' else
                                      'Generation successfully completed and verified by Supervisor.')
+                if review_capture is not None:
+                    completion_reason = 'Generation saved. Visual review is pending.'
                 completion_state = 'failed' if materialization_review_failed else 'completed'
                 if materialization_review_failed:
                     completion_reason += ' Existing failed Supervisor review retained.'
@@ -869,7 +887,7 @@ class BuilderSessionService(models.AbstractModel):
                 if materialization_review_failed:
                     session.current_stage = 'Supervisor review failed'
                 self._update_session_health_and_state(session)
-                if materialization_review_failed:
+                if materialization_review_failed or review_capture is not None:
                     coordinator.event_bus.discard_completion()
                 else:
                     coordinator.event_bus.release_completion(
@@ -882,7 +900,7 @@ class BuilderSessionService(models.AbstractModel):
                 # no new model or schema.
                 try:
                     self._emit_event(
-                        session, (RuntimeEvents.GENERATION_ARTIFACT_GENERATED if mode == 'MUTATION'
+                        session, (RuntimeEvents.GENERATION_ARTIFACT_GENERATED if mode == 'MUTATION' or review_capture is not None
                                   else RuntimeEvents.GENERATION_COMPLETED),
                         _composition_summary(
                             getattr(result_context, 'metadata', None) or {}))

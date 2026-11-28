@@ -1,0 +1,1 @@
+{'name': 'Nexora Local Review Canary', 'version': '19.0.1.0.0', 'depends': ['nexora_studio'], 'installable': True, 'license': 'LGPL-3'}

@@ -248,6 +248,8 @@ class ValidationEngine(BaseGenerationEngine):
             "build_output_path": None,
             "exit_code": None,
         }
+        from ..core.generated_review_handoff import reset_generated_build, receive_generated_build, current_capture
+        reset_generated_build()
         workspace_path = getattr(artifact.workspace, "project_path", None)
         if not workspace_path or not os.path.isdir(workspace_path):
             evidence["skipped"] = True
@@ -264,6 +266,9 @@ class ValidationEngine(BaseGenerationEngine):
 
         evidence["ran"] = True
 
+        if current_capture() is not None:
+            from odoo.addons.nexora_review_canary.generated_spa_build import build_for_generation
+            return build_for_generation(artifact, runtime, issues, evidence, current_capture())
         install_res = installer.install_project(workspace_path)
         evidence["install"] = install_res
         evidence["exit_code"] = install_res.get("exit_code")
@@ -277,6 +282,12 @@ class ValidationEngine(BaseGenerationEngine):
             return evidence
 
         build_res = installer.build_project(workspace_path)
+        build_res = dict(build_res)
+        sealed_build = build_res.pop('_sealed_frontend_review', None)
+        if sealed_build is not None and build_res.get('success') is True and build_res.get('exit_code') == 0:
+            from ..core.review_diagnostics import artifact_identity
+            receive_generated_build(sealed_build, artifact_identity=artifact_identity(artifact),
+                rendered_files_identity=artifact.generation_metadata.get('rendered_files_identity'))
         evidence["build"] = build_res
         evidence["exit_code"] = build_res.get("exit_code")
         evidence["build_output_path"] = build_res.get("dist_path")
